@@ -7,6 +7,7 @@ CXX="${CXX:-g++}"
   -I"$DIR/src" \
   "$DIR/src/main.cpp" \
   "$DIR/src/io_index.cpp" \
+  "$DIR/src/resolve.cpp" \
   "$DIR/src/align_short.cpp" \
   "$DIR/src/align_long.cpp" \
   -ldl -o "$DIR/bin/crestmap"

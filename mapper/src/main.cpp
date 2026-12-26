@@ -6,6 +6,7 @@
 #include <memory>
 #include <omp.h>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using namespace crestmap;
@@ -57,20 +58,82 @@ InsertStats estimate_inserts(const Reference& ref, const MinimizerIndex& index,
     return stats;
 }
 
+void append_pair(const Reference& ref, const FastqRead& first, const FastqRead& second,
+                 const Alignment& a, const Alignment& b, std::string& chunk,
+                 std::string& line, std::string& rc) {
+    format_sam_record(ref, first, a, &b, true, true, line, rc);
+    chunk += line;
+    format_sam_record(ref, second, b, &a, true, false, line, rc);
+    chunk += line;
+}
+
+// Keep just one batch of formatted SAM in memory, even at the ambiguity limit.
+void write_resolved(FILE* output, size_t n, size_t batch_size, size_t chunk_size, auto format) {
+    std::vector<std::string> chunks;
+    for (size_t start = 0; start < n; start += batch_size) {
+        const size_t end = std::min(n, start + batch_size);
+        chunks.resize((end - start + chunk_size - 1) / chunk_size);
+        #pragma omp parallel
+        {
+            std::string line, rc;
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t j = 0; j < chunks.size(); ++j) {
+                auto& chunk = chunks[j];
+                chunk.clear();
+                const size_t begin = start + j * chunk_size;
+                const size_t stop = std::min(end, begin + chunk_size);
+                for (size_t i = begin; i < stop; ++i) format(i, chunk, line, rc);
+            }
+        }
+        for (const auto& chunk : chunks) write_sam(output, chunk);
+    }
+}
+
+// The FASTQ reader reuses batch slots, so even a short read can own a large
+// buffer. These capacities belong to fixed input slots, independent of scheduling.
+uint64_t retained_bytes(const FastqRead& read, const Alignment& aln) {
+    return read.name.capacity() + read.seq.capacity() + read.qual.capacity() +
+           aln.cigar.capacity() * sizeof(uint32_t);
+}
+
+// Allow one extra byte per candidate base for sparse edits and vector growth.
+constexpr uint64_t pending_budget = 4'500'000'000;
+constexpr size_t span_bytes = 16;  // Profiles::Span in resolve.cpp
+
 void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfig& cfg,
                FastqReader& first, FastqReader& second, FILE* output) {
     constexpr size_t batch_size = 32768, chunk_size = 64;
+    struct Chunk {
+        std::string sam;
+        std::vector<size_t> confident;
+        std::vector<AmbigPairRecord> pending;
+    };
     std::vector<FastqRead> left, right;
     left.reserve(batch_size);
     right.reserve(batch_size);
-    std::vector<std::string> chunks;
+    std::vector<Chunk> chunks;
+    std::vector<std::pair<Alignment, Alignment>> alignments(batch_size);
+    DonorEvidence evidence(ref.total_len());
+    std::vector<AmbigPairRecord> ambig;
+    uint64_t pending_bytes = 0;
     InsertStats stats;
+    const auto flush = [&] {
+        if (ambig.empty()) return;
+        evidence.resolve_short_pairs(ref, stats, cfg, ambig, omp_get_max_threads());
+        write_resolved(output, ambig.size(), batch_size, chunk_size,
+            [&](size_t i, std::string& chunk, std::string& line, std::string& rc) {
+                const auto& r = ambig[i];
+                append_pair(ref, r.r1, r.r2, r.init1, r.init2, chunk, line, rc);
+            });
+        ambig.clear();
+        pending_bytes = 0;
+    };
     bool initial = true;
     for (;;) {
         const size_t n = first.read_batch(left, batch_size);
         if (second.read_batch(right, batch_size) != n)
             throw std::runtime_error("Paired FASTQ files have different read counts");
-        if (!n) return;
+        if (!n) break;
         for (size_t i = 0; i < n; ++i) {
             if (left[i].name != right[i].name)
                 throw std::runtime_error("Paired FASTQ QNAME mismatch: R1=" + left[i].name +
@@ -84,26 +147,46 @@ void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfi
         #pragma omp parallel
         {
             ThreadScratch scratch;
-            Alignment a, b;
             std::string line;
             #pragma omp for schedule(dynamic, 1)
             for (size_t j = 0; j < chunks.size(); ++j) {
                 auto& chunk = chunks[j];
-                chunk.clear();
+                chunk.sam.clear();
+                chunk.confident.clear();
+                chunk.pending.clear();
                 const size_t end = std::min(n, (j + 1) * chunk_size);
                 for (size_t i = j * chunk_size; i < end; ++i) {
-                    a.reset();
-                    b.reset();
-                    align_short_pair(ref, index, left[i], right[i], stats, cfg, a, b, scratch);
-                    format_sam_record(ref, left[i], a, &b, true, true, line, scratch.rc1);
-                    chunk += line;
-                    format_sam_record(ref, right[i], b, &a, true, false, line, scratch.rc2);
-                    chunk += line;
+                    auto& [a, b] = alignments[i];
+                    std::vector<TiedPair> ties;
+                    align_short_pair(ref, index, left[i], right[i], stats, cfg, a, b, scratch, &ties);
+                    if (a.mapq >= 20 && b.mapq >= 20) {
+                        append_pair(ref, left[i], right[i], a, b, chunk.sam, line, scratch.rc1);
+                        chunk.confident.push_back(i);
+                    } else {
+                        chunk.pending.push_back({std::move(left[i]), std::move(right[i]),
+                                                 std::move(a), std::move(b), std::move(ties)});
+                    }
                 }
             }
         }
-        for (const auto& chunk : chunks) write_sam(output, chunk);
+        for (auto& chunk : chunks) {
+            write_sam(output, chunk.sam);
+            for (size_t i : chunk.confident) {
+                const auto& [a, b] = alignments[i];
+                evidence.add_alignment(ref, left[i], a);
+                evidence.add_alignment(ref, right[i], b);
+            }
+            for (auto& r : chunk.pending) {
+                const size_t bases = r.r1.seq.size() + r.r2.seq.size();
+                pending_bytes += sizeof(r) + retained_bytes(r.r1, r.init1) +
+                                 retained_bytes(r.r2, r.init2) + r.ties.capacity() * sizeof(TiedPair) +
+                                 r.ties.size() * (2 * span_bytes + bases);
+                ambig.push_back(std::move(r));
+            }
+            if (ambig.size() >= 2'500'000 || pending_bytes >= pending_budget) flush();
+        }
     }
+    flush();
 }
 
 void map_long(const Reference& ref, const MinimizerIndex& index, const MapConfig& cfg,
@@ -111,22 +194,52 @@ void map_long(const Reference& ref, const MinimizerIndex& index, const MapConfig
     constexpr size_t batch_size = 2048;
     std::vector<FastqRead> reads;
     reads.reserve(batch_size);
-    std::vector<std::string> lines;
+    std::vector<std::string> lines(batch_size);
+    std::vector<Alignment> alignments(batch_size);
+    std::vector<std::vector<CandidateHit>> ties(batch_size);
+    DonorEvidence evidence(ref.total_len());
+    std::vector<AmbigLongRecord> ambig;
+    uint64_t pending_bytes = 0;
+    const auto flush = [&] {
+        if (ambig.empty()) return;
+        evidence.resolve_long_reads(ref, index, cfg, ambig, omp_get_max_threads());
+        write_resolved(output, ambig.size(), batch_size, 16,
+            [&](size_t i, std::string& chunk, std::string& line, std::string& rc) {
+                const auto& r = ambig[i];
+                format_sam_record(ref, r.read, r.init, nullptr, false, false, line, rc);
+                chunk += line;
+            });
+        ambig.clear();
+        pending_bytes = 0;
+    };
     while (const size_t n = input.read_batch(reads, batch_size)) {
-        lines.resize(n);
         #pragma omp parallel
         {
             ThreadScratch scratch;
-            Alignment aln;
             #pragma omp for schedule(dynamic, 16)
             for (size_t i = 0; i < n; ++i) {
-                aln.reset();
-                align_long_read(ref, index, reads[i], cfg, aln, scratch);
-                format_sam_record(ref, reads[i], aln, nullptr, false, false, lines[i], scratch.rc1);
+                auto& aln = alignments[i];
+                align_long_read(ref, index, reads[i], cfg, aln, scratch, &ties[i]);
+                if (aln.mapq >= 20)
+                    format_sam_record(ref, reads[i], aln, nullptr, false, false, lines[i], scratch.rc1);
             }
         }
-        for (const auto& line : lines) write_sam(output, line);
+        for (size_t i = 0; i < n; ++i) {
+            auto& aln = alignments[i];
+            if (aln.mapq >= 20) {
+                write_sam(output, lines[i]);
+                evidence.add_alignment(ref, reads[i], aln, true);
+            } else {
+                const size_t candidates = std::min<size_t>(16, ties[i].size());
+                pending_bytes += sizeof(AmbigLongRecord) + retained_bytes(reads[i], aln) +
+                                 ties[i].capacity() * sizeof(CandidateHit) +
+                                 candidates * (span_bytes + reads[i].seq.size());
+                ambig.push_back({std::move(reads[i]), std::move(aln), std::move(ties[i])});
+                if (pending_bytes >= pending_budget) flush();
+            }
+        }
     }
+    flush();
 }
 }  // namespace
 
