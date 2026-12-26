@@ -10,13 +10,17 @@ namespace {
 
 constexpr int kQposBits = 27;          // oriented query position inside a packed anchor
 constexpr size_t kMinAnchors = 10;     // fewer anchors than this relaxes the occurrence cap
+constexpr size_t kMaxAnchors = 250000; // rarest minimizers first beyond this many
 constexpr size_t kMaxChains = 6;
-constexpr int kMaxGapLen = 4000;       // longest inter-anchor gap given to the DP
+constexpr int kSameLocusGap = 500;     // chains at most this far apart on the reference share a locus
+constexpr int kMaxGapLen = 12000;      // longest inter-anchor gap given to the DP
+constexpr int kLongGapLen = 4000;      // gaps beyond this get the narrower band
 constexpr int kMaxGapDiff = 400;       // largest length difference given to the DP
 constexpr int kMinBand = 24;
 constexpr int kMaxBand = 256;
+constexpr int kMaxLongGapBand = 96;
 constexpr int kMaxDetour = 300;        // longest off-diagonal excursion re-aligned by the DP
-constexpr double kFullChainScore = 120.0; // chains below this score lose MAPQ
+constexpr uint8_t kForcedGapMapq = 10; // MAPQ limit when a gap was placed without the DP
 constexpr int kNegInf = -(1 << 29);
 
 // Trace byte: bits 0-1 source of H, bit 2 deletion extends, bit 3 insertion extends.
@@ -34,6 +38,17 @@ struct Chain {
     bool is_rev;
     int32_t q_beg; // query interval in original read orientation
     int32_t q_end;
+    int32_t r_beg; // contig-local reference interval
+    int32_t r_end;
+};
+
+// Occurrences of one read minimizer in the index.
+struct Seed {
+    uint64_t hash;
+    uint32_t beg;
+    uint32_t count;
+    uint32_t pos;
+    uint8_t is_rev;
 };
 
 struct Cell {
@@ -42,13 +57,15 @@ struct Cell {
 };
 
 struct Work {
+    std::vector<Seed> seeds;
     std::vector<uint64_t> keys; // strand (1 bit) | global position | oriented query position
     std::vector<Anchor> anchors;
+    std::vector<uint32_t> run;  // first anchor on the same reference position
     std::vector<int32_t> score;
     std::vector<int32_t> pred;
     std::vector<uint32_t> order;
     std::vector<uint8_t> visited;
-    std::vector<Chain> chains;  // best first
+    std::vector<Chain> chains;  // the primary, then its rivals
     std::vector<Anchor> path;   // anchors of chains[0], ascending
     std::vector<int32_t> gap_penalty;
     int gap_penalty_k = -1;
@@ -56,6 +73,7 @@ struct Work {
     std::vector<int32_t> ins;
     std::vector<uint8_t> trace;
     std::vector<uint32_t> ops;  // CIGAR of the last DP, from its end to its start
+    bool forced_gap = false;    // the alignment has a gap placed without the DP
     std::string q_rev;
     std::string r_rev;
 };
@@ -72,21 +90,37 @@ bool key_is_rev(uint64_t key) noexcept { return (key >> 63) != 0; }
 
 void collect_anchors(Work& work, const MinimizerIndex& idx, const std::vector<Minimizer>& mins,
                      int read_len, const MapConfig& cfg) {
+    size_t total = 0;
     for (const uint32_t cap : {cfg.max_occ, cfg.rescue_occ}) {
-        work.keys.clear();
+        work.seeds.clear();
+        total = 0;
         for (const Minimizer& m : mins) {
             uint32_t beg = 0, end = 0;
             const uint32_t count = idx.lookup(m.hash, beg, end);
             if (count == 0 || count > cap) continue;
-            for (uint32_t i = beg; i < end; ++i) {
-                const uint64_t occ = idx.positions[i];
-                const bool rev = occ_is_rev(occ) != (m.is_rev != 0);
-                const uint32_t q = rev ? static_cast<uint32_t>(read_len - idx.k) - m.pos : m.pos;
-                work.keys.push_back((static_cast<uint64_t>(rev) << 63) |
-                                    (occ_gpos(occ) << kQposBits) | q);
-            }
+            work.seeds.push_back({m.hash, beg, count, m.pos, m.is_rev});
+            total += count;
         }
-        if (work.keys.size() >= kMinAnchors) break;
+        if (total >= kMinAnchors) break;
+    }
+    if (total > kMaxAnchors) {
+        // Ties go by hash, so the k-mers kept from a repeat still occur in all of its units.
+        std::sort(work.seeds.begin(), work.seeds.end(), [](const Seed& a, const Seed& b) {
+            if (a.count != b.count) return a.count < b.count;
+            return a.hash != b.hash ? a.hash < b.hash : a.pos < b.pos;
+        });
+        size_t kept = 0;
+        for (total = 0; total + work.seeds[kept].count <= kMaxAnchors; ++kept) total += work.seeds[kept].count;
+        work.seeds.resize(kept);
+    }
+    work.keys.clear();
+    for (const Seed& s : work.seeds) {
+        for (uint32_t i = s.beg; i < s.beg + s.count; ++i) {
+            const uint64_t occ = idx.positions[i];
+            const bool rev = occ_is_rev(occ) != (s.is_rev != 0);
+            const uint32_t q = rev ? static_cast<uint32_t>(read_len - idx.k) - s.pos : s.pos;
+            work.keys.push_back((static_cast<uint64_t>(rev) << 63) | (occ_gpos(occ) << kQposBits) | q);
+        }
     }
     // Contig offsets ascend, so key order is (strand, contig, reference, query).
     std::sort(work.keys.begin(), work.keys.end());
@@ -104,11 +138,13 @@ void prepare_gap_penalty(Work& work, int k, int max_gap) {
 }
 
 // Best chain score ending at every anchor; chains stay within one strand of one contig.
-// A tandem repeat can put more anchors on neighboring positions than the window holds, so
-// the best anchor so far is a candidate too and carries the chain across.
+// A tandem repeat puts one anchor per unit on every reference position, so the window counts
+// positions, and only the anchors next to the current diagonal are tried on each. The best
+// anchor so far is a candidate too and carries the chain across stretches without anchors.
 void chain_anchors(Work& work, const Reference& ref, int k, const MapConfig& cfg) {
     const size_t n = work.keys.size();
     work.anchors.resize(n);
+    work.run.resize(n);
     work.score.resize(n);
     work.pred.resize(n);
     prepare_gap_penalty(work, k, cfg.max_chain_skip);
@@ -127,9 +163,8 @@ void chain_anchors(Work& work, const Reference& ref, int k, const MapConfig& cfg
         const Anchor a{static_cast<int32_t>(gpos - offset),
                        static_cast<int32_t>(key & ((uint64_t{1} << kQposBits) - 1))};
         work.anchors[i] = a;
+        work.run[i] = i > group && work.anchors[i - 1].r == a.r ? work.run[i - 1] : static_cast<uint32_t>(i);
         int32_t best = k, best_pred = -1;
-        const size_t window = static_cast<size_t>(cfg.max_chain_iter);
-        const size_t lo = i - group > window ? i - window : group;
         const auto extend = [&](size_t j) {
             const int dr = a.r - work.anchors[j].r;
             const int dq = a.q - work.anchors[j].q;
@@ -141,21 +176,51 @@ void chain_anchors(Work& work, const Reference& ref, int k, const MapConfig& cfg
                 best_pred = static_cast<int32_t>(j);
             }
         };
-        if (a.r - work.anchors[top].r > cfg.max_chain_skip) {
-            top = i;
-            for (size_t j = i; j-- > lo && a.r - work.anchors[j].r <= cfg.max_chain_skip;) {
-                if (top == i || work.score[j] > work.score[top]) top = j;
+        const bool top_expired = a.r - work.anchors[top].r > cfg.max_chain_skip;
+        if (top_expired) top = i;
+        else extend(top);
+        const auto visit = [&](size_t j) {
+            extend(j);
+            if (top_expired && (top == i || work.score[j] > work.score[top])) top = j;
+        };
+        size_t end = work.run[i];
+        for (int positions = 0; end > group && positions < cfg.max_chain_iter; ++positions) {
+            const size_t beg = work.run[end - 1];
+            const int dr = a.r - work.anchors[beg].r;
+            if (dr > cfg.max_chain_skip) break;
+            size_t j = beg;
+            if (end - beg > 1) {
+                const auto first = work.anchors.begin();
+                j = static_cast<size_t>(std::partition_point(first + static_cast<std::ptrdiff_t>(beg),
+                                                             first + static_cast<std::ptrdiff_t>(end),
+                                                             [&](const Anchor& x) { return x.q < a.q - dr; }) - first);
+                if (j > beg) visit(j - 1);
             }
+            if (j < end) visit(j);
+            end = beg;
         }
-        for (size_t j = i; j-- > lo && a.r - work.anchors[j].r <= cfg.max_chain_skip;) extend(j);
-        if (top < lo) extend(top);
         work.score[i] = best;
         work.pred[i] = best_pred;
         if (best >= work.score[top]) top = i;
     }
 }
 
-// Greedily take the best chains over unused anchors; keeps the anchors of the first one.
+// Only chains that explain the same part of the read at another locus are alternative
+// placements. A chain over another part (split read, large rearrangement) says nothing about
+// this one, and a parallel chain at the primary locus is its shadow in a local repeat, unless it
+// explains the read just as well: then the read lies inside a tandem array and could be either.
+bool competes(const Chain& c, const Chain& primary) noexcept {
+    if (c.score * 100 < primary.score * 99 && c.cid == primary.cid && c.is_rev == primary.is_rev) {
+        const int r_ov = std::min(c.r_end, primary.r_end) - std::max(c.r_beg, primary.r_beg);
+        const int r_min = std::min(c.r_end - c.r_beg, primary.r_end - primary.r_beg);
+        if (2 * r_ov >= r_min) return false;
+    }
+    const int overlap = std::min(c.q_end, primary.q_end) - std::max(c.q_beg, primary.q_beg);
+    return 2 * overlap >= std::min(c.q_end - c.q_beg, primary.q_end - primary.q_beg);
+}
+
+// Greedily take the best chain over unused anchors, then the best ones that compete with it;
+// keeps the anchors of the first one.
 void extract_chains(Work& work, const Reference& ref, int k, int read_len, const MapConfig& cfg) {
     const size_t n = work.anchors.size();
     work.chains.clear();
@@ -181,12 +246,14 @@ void extract_chains(Work& work, const Reference& ref, int k, int read_len, const
         if (score < cfg.min_chain_score) continue;
         const uint64_t key = work.keys[last];
         Chain c{score, ref.contig_of(key_gpos(key)), key_is_rev(key),
-                work.anchors[static_cast<size_t>(first)].q, work.anchors[last].q + k};
+                work.anchors[static_cast<size_t>(first)].q, work.anchors[last].q + k,
+                work.anchors[static_cast<size_t>(first)].r, work.anchors[last].r + k};
         if (c.is_rev) {
             const int32_t q_beg = c.q_beg;
             c.q_beg = read_len - c.q_end;
             c.q_end = read_len - q_beg;
         }
+        if (!primary && !competes(c, work.chains.front())) continue;
         work.chains.push_back(c);
         if (work.chains.size() == kMaxChains) break;
     }
@@ -349,7 +416,8 @@ void bridge(Work& work, const char* q, int dq, const char* r, int dr, const MapC
     const int diff = dr - dq;
     if (std::max(dr, dq) <= kMaxGapLen && std::abs(diff) <= kMaxGapDiff) {
         // The band is slack around both corner diagonals, so the end is always reachable.
-        const int band = std::min(kMaxBand, std::max(kMinBand, std::abs(diff) + kMinBand));
+        const int max_band = std::max(dr, dq) > kLongGapLen ? kMaxLongGapBand : kMaxBand;
+        const int band = std::min(max_band, std::abs(diff) + kMinBand);
         banded_dp<false>(work, q, dq, r, dr, std::min(0, diff) - band, std::max(0, diff) + band, cfg);
         for (size_t i = work.ops.size(); i-- > 0;) {
             append_cigar_op(cigar, cigar_len(work.ops[i]), static_cast<CigarOp>(cigar_op(work.ops[i])));
@@ -357,6 +425,7 @@ void bridge(Work& work, const char* q, int dq, const char* r, int dr, const MapC
         return;
     }
     // Too large for the DP: one gap, placed where the flanks have the fewest mismatches.
+    work.forced_gap = true;
     const int aligned = std::min(dr, dq);
     const char* q_tail = q + (dq - aligned);
     const char* r_tail = r + (dr - aligned);
@@ -377,6 +446,7 @@ void bridge(Work& work, const char* q, int dq, const char* r, int dr, const MapC
 // Base-level alignment along work.path; fills out.pos_0based and out.cigar.
 void align_path(Work& work, std::string_view contig, std::string_view seq, int k,
                 const MapConfig& cfg, Alignment& out) {
+    work.forced_gap = false;
     const Anchor first = work.path.front();
     const int band = cfg.band_width;
     const int head_r = std::min(first.r, first.q + band);
@@ -426,29 +496,23 @@ int cigar_score(const Alignment& aln, int aligned, const MapConfig& cfg) noexcep
 
 // ---------------------------------------------------------------- MAPQ
 
-// Only chains that explain the same part of the read are alternative placements; a chain over
-// another part (split read, large rearrangement) says nothing about this one.
-bool competes(const Chain& c, const Chain& primary) noexcept {
-    const int overlap = std::min(c.q_end, primary.q_end) - std::max(c.q_beg, primary.q_beg);
-    return 2 * overlap >= std::min(c.q_end - c.q_beg, primary.q_end - primary.q_beg);
-}
-
-void set_mapq(const std::vector<Chain>& chains, Alignment& out) noexcept {
+// The same relative margin means more on a longer chain, so it is weighted by the root of the
+// chain length in k-mers. Chains of less than four k-mers lose MAPQ.
+void set_mapq(const Work& work, int k, Alignment& out) noexcept {
+    const std::vector<Chain>& chains = work.chains;
     const Chain& primary = chains.front();
     int second = 0, close = 0;
-    for (size_t i = 1; i < chains.size(); ++i) {
-        if (competes(chains[i], primary)) second = std::max(second, chains[i].score);
-    }
-    for (size_t i = 1; i < chains.size(); ++i) {
-        if (competes(chains[i], primary) && chains[i].score * 10 >= second * 9) ++close;
-    }
+    for (size_t i = 1; i < chains.size(); ++i) second = std::max(second, chains[i].score);
+    for (size_t i = 1; i < chains.size(); ++i) close += chains[i].score * 10 >= second * 9;
     const double s1 = primary.score;
     const double ratio = second / s1;
     // Reported on the scale of the alignment score, so equal chains give equal AS and XS.
     out.second_score = static_cast<int32_t>(std::lround(ratio * out.score));
-    const double q = 40.0 * (1.0 - ratio) * std::min(1.0, s1 / kFullChainScore) -
+    const double scale = std::min(1.0, s1 / (4.0 * k));
+    const double q = 10.0 * (1.0 - ratio) * std::sqrt(s1 / k) * scale -
                      4.343 * std::log(static_cast<double>(std::max(1, close)));
     out.mapq = static_cast<uint8_t>(std::clamp<long>(std::lround(q), 0, 60));
+    if (work.forced_gap) out.mapq = std::min(out.mapq, kForcedGapMapq);
 }
 
 }  // namespace
@@ -487,7 +551,7 @@ void align_long_read(const Reference& ref, const MinimizerIndex& idx, const Fast
     out.is_rev = primary.is_rev;
     out.is_mapped = true;
     out.score = cigar_score(out, static_cast<int>(aligned), cfg);
-    set_mapq(work.chains, out);
+    set_mapq(work, idx.k, out);
 }
 
 }  // namespace crestmap

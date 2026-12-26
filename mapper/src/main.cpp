@@ -57,17 +57,6 @@ InsertStats estimate_inserts(const Reference& ref, const MinimizerIndex& index,
     return stats;
 }
 
-// Validate both mates before either record reports its partner's coordinates.
-// Replay only needs the query length here. The formatter scores oriented bases.
-void check_mate(const Reference& ref, const FastqRead& read, Alignment& a) {
-    if (!a.is_mapped) return;
-    int32_t unused_nm;
-    if (a.contig_id < 0 || size_t(a.contig_id) >= ref.contigs.size() ||
-        !replay_cigar_nm(ref.contig_view(a.contig_id), a.pos_0based, read.seq,
-                         a.cigar, a.ref_len, unused_nm))
-        a.reset();
-}
-
 void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfig& cfg,
                FastqReader& first, FastqReader& second, FILE* output) {
     constexpr size_t batch_size = 32768, chunk_size = 64;
@@ -82,6 +71,11 @@ void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfi
         if (second.read_batch(right, batch_size) != n)
             throw std::runtime_error("Paired FASTQ files have different read counts");
         if (!n) return;
+        for (size_t i = 0; i < n; ++i) {
+            if (left[i].name != right[i].name)
+                throw std::runtime_error("Paired FASTQ QNAME mismatch: R1=" + left[i].name +
+                                         ", R2=" + right[i].name);
+        }
         if (initial) {
             stats = estimate_inserts(ref, index, cfg, left, right);
             initial = false;
@@ -101,8 +95,6 @@ void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfi
                     a.reset();
                     b.reset();
                     align_short_pair(ref, index, left[i], right[i], stats, cfg, a, b, scratch);
-                    check_mate(ref, left[i], a);
-                    check_mate(ref, right[i], b);
                     format_sam_record(ref, left[i], a, &b, true, true, line, scratch.rc1);
                     chunk += line;
                     format_sam_record(ref, right[i], b, &a, true, false, line, scratch.rc2);

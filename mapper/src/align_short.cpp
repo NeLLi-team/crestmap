@@ -72,6 +72,7 @@ struct Candidate {
     bool ungapped = false;         // full-length {len}M is the final alignment
     int32_t potential = kNoScore;  // upper estimate of the gapped score
     int64_t dp_diag = 0;
+    int32_t cov = 0;               // seed coverage of its cluster, 0 when rescued
 };
 
 struct DpEnd {
@@ -89,6 +90,9 @@ struct Mate {
     std::vector<Cluster> clusters;
     std::vector<Candidate> cands;
     int best = kNoScore;
+    // Repeats can hide equally good placements from the search; these bound what was missed.
+    int unseen = kNoScore; // highest score possible at a locus none of the seed hits point to
+    int dropped_cov = 0;   // best seed coverage among the clusters that were not scored
     // k-mer lookup used by mate rescue, one per orientation
     std::array<bool, 2> has_kmers{};
     std::array<std::array<uint16_t, kRescueSlots>, 2> slot{}; // qpos + 1
@@ -128,6 +132,8 @@ void prepare_mate(Mate& m, const FastqRead& read, std::string& rc_buf) {
     m.cands.clear();
     m.seeds.clear();
     m.best = kNoScore;
+    m.unseen = kNoScore;
+    m.dropped_cov = 0;
     m.has_kmers = {false, false};
     const size_t n = read.seq.size();
     for (size_t s = 0; s < 2; ++s) {
@@ -435,7 +441,27 @@ void sort_hits(std::vector<uint64_t>& v, std::vector<uint64_t>& tmp) {
 // Hit key: strand (1 bit) | global diagonal + read length | oriented query position (12 bits).
 constexpr int kQposBits = 12;
 
-void collect_hits(Work& work, const Mate& m, const MinimizerIndex& idx, const MapConfig& cfg) {
+// Highest score of a placement that shares none of the seeds whose hits are all known: the
+// first `complete` ones and those absent from the reference. A seed is missing only when a
+// mismatch falls on it or on its minimizer window, so seeds apart from each other need one each.
+int unseen_score(Work& work, const Mate& m, size_t complete, const std::vector<Minimizer>& mins,
+                 const MapConfig& cfg) {
+    std::vector<uint32_t>& hidden = work.order; // positions of the other seeds
+    hidden.clear();
+    for (size_t i = complete; i < m.seeds.size(); ++i) hidden.push_back(m.seeds[i].qpos);
+    std::sort(hidden.begin(), hidden.end());
+    int mismatches = 0, reach = 0;
+    for (const Minimizer& mz : mins) { // ascending positions
+        const int pos = static_cast<int>(mz.pos);
+        if (pos - (cfg.w - 1) < reach || std::binary_search(hidden.begin(), hidden.end(), mz.pos)) continue;
+        ++mismatches;
+        reach = pos + cfg.k + cfg.w - 1;
+    }
+    return m.len * cfg.match - mismatches * (cfg.match + cfg.mismatch);
+}
+
+void collect_hits(Work& work, Mate& m, const MinimizerIndex& idx, const MapConfig& cfg,
+                  const std::vector<Minimizer>& mins) {
     work.hits.clear();
     size_t usable = 0;
     for (const uint32_t cap : {cfg.max_occ, cfg.rescue_occ, kRepeatOcc}) {
@@ -444,6 +470,7 @@ void collect_hits(Work& work, const Mate& m, const MinimizerIndex& idx, const Ma
     }
     const uint32_t len = static_cast<uint32_t>(m.len);
     const uint32_t k = static_cast<uint32_t>(idx.k);
+    size_t complete = 0; // seeds used with all of their occurrences; the index caps the others
     for (size_t i = 0; i < usable; ++i) {
         const Seed& s = m.seeds[i];
         if (i >= kMinSeedsUsed && work.hits.size() + s.occ > kMaxHits) break;
@@ -454,7 +481,9 @@ void collect_hits(Work& work, const Mate& m, const MinimizerIndex& idx, const Ma
             work.hits.push_back((static_cast<uint64_t>(rev) << 63) |
                                 ((occ_gpos(occ) + len - q) << kQposBits) | q);
         }
+        if (s.occ <= cfg.rescue_occ) ++complete;
     }
+    if (complete < m.seeds.size()) m.unseen = unseen_score(work, m, complete, mins, cfg);
     sort_hits(work.hits, work.hits_tmp);
 }
 
@@ -564,6 +593,13 @@ int min_report_score(int len, const MapConfig& cfg) noexcept {
 void score_candidates(Work& work, Mate& m, const Reference& ref, const MapConfig& cfg) {
     if (m.clusters.empty()) return;
     select_clusters(work, m.clusters);
+    if (work.order.size() < m.clusters.size()) {
+        size_t next = 0;
+        for (uint32_t i = 0; i < m.clusters.size(); ++i) {
+            if (next < work.order.size() && work.order[next] == i) ++next;
+            else m.dropped_cov = std::max(m.dropped_cov, m.clusters[i].cov);
+        }
+    }
     for (const uint32_t i : work.order) {
         const char* p = ref.concat.data() + std::max<int64_t>(0, m.clusters[i].best_diag);
         for (int off = 0; off < m.len + 64; off += 64) __builtin_prefetch(p + off);
@@ -572,6 +608,7 @@ void score_candidates(Work& work, Mate& m, const Reference& ref, const MapConfig
         const Cluster& cl = m.clusters[i];
         m.cands.push_back(evaluate_diagonal(m, ref, cl.cid, cl.is_rev, cl.best_diag, cl.gdiag,
                                             cl.single_diag, cfg));
+        m.cands.back().cov = cl.cov;
         m.best = std::max(m.best, m.cands.back().score);
     }
     std::vector<uint32_t>& order = work.order;
@@ -602,7 +639,7 @@ void score_candidates(Work& work, Mate& m, const Reference& ref, const MapConfig
 void find_clusters(Work& work, Mate& m, const Reference& ref, const MinimizerIndex& idx,
                    const MapConfig& cfg, const std::vector<Minimizer>& mins) {
     find_seeds(m, idx, mins);
-    collect_hits(work, m, idx, cfg);
+    collect_hits(work, m, idx, cfg, mins);
     cluster_hits(work, m, ref, idx.k);
 }
 
@@ -775,7 +812,7 @@ bool same_locus(const Candidate& a, const Candidate& b) noexcept {
 uint8_t margin_mapq(int margin, int rivals) noexcept {
     if (margin <= 0) return 0;
     const double q = 3.0 * margin - 4.343 * std::log(static_cast<double>(std::max(1, rivals)));
-    return static_cast<uint8_t>(std::clamp(static_cast<int>(q + 0.5), 1, 60));
+    return static_cast<uint8_t>(std::clamp(q + 0.5, 1.0, 60.0));
 }
 
 struct Choice {
@@ -796,8 +833,25 @@ Choice compare_loci(const Mate& m, size_t chosen, const Value& value) {
     return ch;
 }
 
+// Highest score that a placement missed by the search could have; kNoScore when nothing
+// comparable to `c` was missed. A mismatch costs a cluster at most `site` bases of coverage.
+int hidden_score(const Mate& m, const Candidate& c, const MapConfig& cfg) noexcept {
+    if (m.dropped_cov == 0 || 2 * m.dropped_cov < c.cov) return m.unseen;
+    const int site = 2 * (cfg.k + cfg.w - 1) - 1;
+    const int missing = std::max(0, c.cov - m.dropped_cov);
+    return std::max(m.unseen, m.best - (missing + site - 1) / site * (cfg.match + cfg.mismatch));
+}
+
+// MAPQ against the visible loci and against the pool that may hide more of them. `lost` is what
+// the reported alignment scores below the candidate.
+uint8_t placement_mapq(const Choice& ch, int hidden, int lost) noexcept {
+    const int value = ch.value - std::max(0, lost);
+    return std::min(margin_mapq(value - ch.second, ch.rivals),
+                    margin_mapq(value - hidden, static_cast<int>(kMaxScreened)));
+}
+
 // Write the base-level alignment of `cand`; leaves `out` unmapped when it fails the
-// aligned-length rules or the replay check.
+// aligned-length rules, the minimum score or the replay check.
 void emit(Work& work, const Mate& m, const Candidate& cand, const Reference& ref,
           const MapConfig& cfg, Alignment& out) {
     const std::string_view contig = ref.contig_view(cand.cid);
@@ -824,8 +878,10 @@ void emit(Work& work, const Mate& m, const Candidate& cand, const Reference& ref
             if (enough_aligned()) break;
         }
     }
-    if (!enough_aligned() || !replay_cigar_nm(contig, out.pos_0based, m.oriented(cand.is_rev),
-                                              out.cigar, out.ref_len, out.nm)) {
+    // An alignment redone end to end can score far below the clipped one that was accepted.
+    if (!enough_aligned() || out.score < min_report_score(m.len, cfg) ||
+        !replay_cigar_nm(contig, out.pos_0based, m.oriented(cand.is_rev), out.cigar, out.ref_len,
+                         out.nm)) {
         out.reset();
         return;
     }
@@ -846,24 +902,40 @@ void emit_single(Work& work, const Mate& m, const Reference& ref, const MapConfi
                  Alignment& out) {
     if (m.cands.empty()) return;
     const size_t best = best_index(m);
-    const Choice ch = compare_loci(m, best, [](const Candidate& c) { return c.score; });
-    emit(work, m, m.cands[best], ref, cfg, out);
+    const Candidate& c = m.cands[best];
+    const Choice ch = compare_loci(m, best, [](const Candidate& x) { return x.score; });
+    emit(work, m, c, ref, cfg, out);
     if (!out.is_mapped) return;
     out.second_score = ch.second;
-    out.mapq = margin_mapq(ch.value - ch.second, ch.rivals);
+    out.mapq = placement_mapq(ch, hidden_score(m, c, cfg), c.score - out.score);
 }
 
-void emit_paired(Work& work, const Mate& m, size_t chosen, int unpaired_mate_score, bool proper,
+// A placement hidden from `m` pairs either with one hidden from its partner or with none: the
+// surroundings of the partner's visible placements are covered by mate rescue.
+void emit_paired(Work& work, const Mate& m, size_t chosen, const Mate& partner, size_t partner_chosen,
                  const Reference& ref, const MapConfig& cfg, Alignment& out) {
-    const Choice ch = compare_loci(m, chosen, [&](const Candidate& c) {
-        return std::max(c.pair_score, c.score + unpaired_mate_score);
+    const Candidate& c = m.cands[chosen];
+    const int unpaired = partner.best - kUnpairedPenalty;
+    const Choice ch = compare_loci(m, chosen, [&](const Candidate& x) {
+        return std::max(x.pair_score, x.score + unpaired);
     });
-    const Choice alone = compare_loci(m, chosen, [](const Candidate& c) { return c.score; });
-    emit(work, m, m.cands[chosen], ref, cfg, out);
+    const Choice alone = compare_loci(m, chosen, [](const Candidate& x) { return x.score; });
+    emit(work, m, c, ref, cfg, out);
     if (!out.is_mapped) return;
     out.second_score = alone.second;
-    out.mapq = margin_mapq(ch.value - ch.second, ch.rivals);
-    out.proper_pair = proper;
+    const int hidden = hidden_score(m, c, cfg) +
+                       std::max(hidden_score(partner, partner.cands[partner_chosen], cfg), unpaired);
+    out.mapq = placement_mapq(ch, hidden, c.score - out.score);
+}
+
+// Forward mate first and insert size in range, judged on the final alignments: clipping and
+// gaps move their ends away from the seed diagonals used for pairing.
+bool is_concordant(const Alignment& a, const Alignment& b, const InsertStats& st) noexcept {
+    if (!a.is_mapped || !b.is_mapped || a.contig_id != b.contig_id || a.is_rev == b.is_rev) return false;
+    const Alignment& fwd = a.is_rev ? b : a;
+    const Alignment& rev = a.is_rev ? a : b;
+    const int64_t isize = int64_t{rev.pos_0based} + rev.ref_len - fwd.pos_0based;
+    return fwd.pos_0based <= rev.pos_0based && isize >= st.min_isize && isize <= st.max_isize;
 }
 
 }  // namespace
@@ -938,9 +1010,9 @@ void align_short_pair(const Reference& ref, const MinimizerIndex& idx, const Fas
         ia = best_index(a);
         ib = best_index(b);
     }
-    emit_paired(work, a, ia, b.best - kUnpairedPenalty, proper, ref, cfg, out1);
-    emit_paired(work, b, ib, a.best - kUnpairedPenalty, proper, ref, cfg, out2);
-    out1.proper_pair = out2.proper_pair = proper && out1.is_mapped && out2.is_mapped;
+    emit_paired(work, a, ia, b, ib, ref, cfg, out1);
+    emit_paired(work, b, ib, a, ia, ref, cfg, out2);
+    out1.proper_pair = out2.proper_pair = proper && is_concordant(out1, out2, isize);
 }
 
 }  // namespace crestmap

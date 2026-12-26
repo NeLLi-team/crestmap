@@ -270,6 +270,7 @@ void test_sam() {
     a.cigar = {make_cigar(1, CIGAR_M), make_cigar(1, CIGAR_I), make_cigar(1, CIGAR_EQ),
                make_cigar(1, CIGAR_D), make_cigar(1, CIGAR_M)};
     int32_t len, nm;
+    assert(replay_cigar_nm("N", 0, "N", {make_cigar(1, CIGAR_M)}, len, nm) && nm == 1);
     assert(replay_cigar_nm(ref.contig_view(0), 0, r1.seq, a.cigar, len, nm) && len == 4 && nm == 2);
     assert(sam(r1, a, nullptr, true) == "q\t0\tc1\t1\t55\t1M1I1=1D1M\t*\t0\t0\tACCT\tABCD\tAS:i:6\tNM:i:2\n");
     a.cigar = {make_cigar(2, CIGAR_M), make_cigar(1, CIGAR_S), make_cigar(1, CIGAR_M)};

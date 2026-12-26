@@ -16,7 +16,7 @@ int g_failures = 0;
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (ok) return;
-    if (++g_failures <= 40) std::fprintf(stderr, "FAIL %s\n", what.c_str());
+    if (++g_failures <= 4000) std::fprintf(stderr, "FAIL %s\n", what.c_str());
 }
 
 using Rng = std::mt19937_64;
@@ -55,6 +55,7 @@ Reference make_reference(const std::vector<std::string>& contigs) {
     return ref;
 }
 
+// Like the production index, keeps at most rescue_occ + 1 positions per key.
 MinimizerIndex make_index(const Reference& ref, const MapConfig& cfg) {
     MinimizerIndex idx;
     idx.k = cfg.k;
@@ -69,11 +70,13 @@ MinimizerIndex make_index(const Reference& ref, const MapConfig& cfg) {
     idx.table_mask = idx.table.size() - 1;
     for (size_t i = 0; i < entries.size();) {
         const uint64_t key = entries[i].first;
-        const uint32_t beg = static_cast<uint32_t>(i);
-        for (; i < entries.size() && entries[i].first == key; ++i) idx.positions.push_back(entries[i].second);
+        const uint32_t beg = static_cast<uint32_t>(idx.positions.size());
+        for (uint32_t n = 0; i < entries.size() && entries[i].first == key; ++i, ++n) {
+            if (n <= cfg.rescue_occ) idx.positions.push_back(entries[i].second);
+        }
         uint64_t slot = (key ^ (key >> 32)) & idx.table_mask;
         while (idx.table[slot].count != 0) slot = (slot + 1) & idx.table_mask;
-        idx.table[slot] = {key, beg, static_cast<uint32_t>(i) - beg};
+        idx.table[slot] = {key, beg, static_cast<uint32_t>(idx.positions.size()) - beg};
     }
     return idx;
 }
@@ -409,6 +412,158 @@ void test_short_repeats(Env& e) {
     }
 }
 
+// ---------------------------------------------------------------- short-read regressions
+
+// A repeat family in which only the first and the last copy match the read; every other copy
+// carries three close SNPs. `filler` is planted between the copies.
+struct Family {
+    Reference ref;
+    std::vector<int> begs; // copy starts on chr1
+    int length;
+};
+
+template <class Variant>
+Family make_family(Rng& rng, int copies, const std::string& unit, const std::string& filler, const Variant& variant) {
+    std::string s = random_dna(rng, 1000);
+    Family f{{}, {}, static_cast<int>(unit.size())};
+    for (int i = 0; i < copies; ++i) {
+        f.begs.push_back(static_cast<int>(s.size()));
+        s += i == 0 || i == copies - 1 ? unit : variant(unit);
+        s += random_dna(rng, 100) + filler + random_dna(rng, 100);
+    }
+    s += random_dna(rng, 1000);
+    f.ref = make_reference({s});
+    return f;
+}
+
+std::string add_snps(Rng& rng, std::string s, int at) {
+    for (const int off : {0, 3, 6}) s[static_cast<size_t>(at + off)] = other_base(rng, s[static_cast<size_t>(at + off)]);
+    return s;
+}
+
+// Both mates lie inside the family, `off` bases into a copy: two placements are equally good,
+// and the search cannot see all copies.
+void check_family(const Family& f, int off, int isize, const std::string& label) {
+    Env e(f.ref, Tech::Illumina);
+    const auto exact = [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); };
+    for (const size_t copy : {size_t{0}, f.begs.size() - 1}) {
+        for (const bool swap : {false, true}) {
+            const PairSim p = make_pair(0, f.begs[copy] + off, isize, kReadLen, kReadLen, swap, exact);
+            Alignment a, b, alone;
+            align(e, p, a, b);
+            check(a.is_mapped && b.is_mapped, label + ": mapped");
+            check(a.mapq <= 15 && b.mapq <= 15, label + ": pair MAPQ " + std::to_string(a.mapq) + "/" + std::to_string(b.mapq));
+            align_short_single(e.ref, e.idx, p.r1.read, e.cfg, alone, e.scratch);
+            check(alone.is_mapped && alone.mapq <= 15, label + ": single MAPQ " + std::to_string(alone.mapq));
+        }
+        // A mate in the unique flank still settles the placement.
+        const int beg = f.begs[copy] + f.length - kReadLen;
+        const PairSim p = make_pair(0, beg, kReadLen + 100, kReadLen, 90, false, exact);
+        Alignment a, b;
+        align(e, p, a, b);
+        check_unique_pair(e, p, a, b, label + " with unique mate");
+    }
+}
+
+void test_short_truncated() {
+    Rng rng(20);
+    // Cluster cap: the seeds left of the SNPs spend the hit budget, so all 130 copies tie on
+    // coverage and two of them are never scored. The filler keeps the seeds over the SNPs common.
+    const std::string unit = random_dna(rng, 900);
+    check_family(make_family(rng, 130, unit, unit.substr(300, 50),
+                             [&](const std::string& s) { return add_snps(rng, s, uniform(rng, 310, 335)); }),
+                 200, 420, "PE 130 copies");
+    // Index cap: positions beyond the first 501 copies are not in the index.
+    const std::string many = random_dna(rng, 500);
+    check_family(make_family(rng, 700, many, "",
+                             [&](const std::string& s) {
+                                 return add_snps(rng, add_snps(rng, s, uniform(rng, 60, 190)), uniform(rng, 290, 420));
+                             }),
+                 50, 400, "PE 700 copies");
+}
+
+// The clipped alignment covers less than half of the read, so it is redone end to end; the
+// result has to stand on its own score.
+void test_short_forced(Env& e) {
+    Rng rng(21);
+    constexpr int kLen = 100, kMinScore = 45;
+    int unmapped = 0;
+    for (int i = 0; i < kReps; ++i) {
+        const int isize = uniform(rng, 320, 480);
+        const bool swap = i & 1;
+        const PairSim p = make_pair(kUniqueContig, uniform(rng, 0, 600000 - isize), isize, kLen, kLen, swap,
+                                    [&](const Locus& l) {
+            std::string s = slice(e.ref, l);
+            if (!l.is_rev) s.replace(45, 55, random_dna(rng, 55));
+            return make_sim(s, l, 0);
+        });
+        Alignment a, b, alone;
+        align(e, p, a, b);
+        const Alignment& half = swap ? b : a;
+        const Alignment& mate = swap ? a : b;
+        align_short_single(e.ref, e.idx, (swap ? p.r2 : p.r1).read, e.cfg, alone, e.scratch);
+        for (const Alignment& x : {half, alone}) {
+            check(!x.is_mapped || x.score >= kMinScore, "PE 45 of 100 bases: score " + std::to_string(x.score) + " MAPQ " + std::to_string(x.mapq));
+            unmapped += !x.is_mapped;
+        }
+        check(mate.is_mapped && mate.mapq >= 30 && mate.proper_pair == half.is_mapped, "PE 45 of 100 bases: mate");
+    }
+    check(unmapped >= kReps, "PE 45 of 100 bases: most are unmapped");
+}
+
+// The tail costs slightly more than a clip, so the end-to-end score is reportable but lower,
+// and the margin to a second locus sharing the first 41 bases shrinks with it.
+void test_short_forced_margin() {
+    Rng rng(22);
+    std::string s = random_dna(rng, 200000);
+    std::vector<std::string> reads;
+    for (size_t beg = 1000; beg + 10000 <= s.size(); beg += 10000) {
+        std::string read = s.substr(beg, 100);
+        for (const size_t start : {size_t{45}, size_t{47}}) {
+            for (size_t at = start; at < 97; at += 5) read[at] = other_base(rng, read[at]);
+        }
+        s.replace(beg + 5000, 41, read, 0, 41);
+        s[beg + 5041] = other_base(rng, read[41]);
+        reads.push_back(std::move(read));
+    }
+    Env e(make_reference({s, random_dna(rng, 1000)}), Tech::Illumina);
+    for (const std::string& read : reads) {
+        Alignment a;
+        align_short_single(e.ref, e.idx, make_read(read), e.cfg, a, e.scratch);
+        check(a.is_mapped && a.score >= 45, "SE forced end to end: mapped");
+        const int margin = a.score - a.second_score;
+        check(a.mapq <= std::max(0, 3 * margin) + 1, "SE forced end to end: MAPQ " + std::to_string(a.mapq) + " at margin " + std::to_string(margin));
+    }
+}
+
+// The pair looks concordant on its seed diagonals but not on its final alignments.
+void test_short_geometry(Env& e) {
+    Rng rng(23);
+    for (int i = 0; i < 20; ++i) {
+        const int beg = uniform(rng, 1000, 500000);
+        const auto exact = [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); };
+        // The reverse read starts left of the forward one.
+        PairSim p = make_pair(kUniqueContig, beg, 130, kReadLen, kReadLen, i & 1, exact);
+        Alignment a, b;
+        align(e, p, a, b);
+        check(a.is_mapped && b.is_mapped && !a.proper_pair && !b.proper_pair, "PE reads past each other: not proper");
+        // Clipping 40 bases of the forward read takes the insert from 320 to 280, below the minimum.
+        const InsertStats tight{375, 20, 300, 450, true};
+        for (const bool clipped : {false, true}) {
+            p = make_pair(kUniqueContig, beg, 320, kReadLen, kReadLen, i & 1, [&](const Locus& l) {
+                std::string s = slice(e.ref, l);
+                if (clipped && !l.is_rev) {
+                    for (size_t at = 0; at < 40; ++at) s[at] = other_base(rng, s[at]);
+                }
+                return make_sim(s, l, 0);
+            });
+            align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, tight, e.cfg, a, b, e.scratch);
+            check(a.is_mapped && b.is_mapped && a.proper_pair == !clipped && b.proper_pair == !clipped,
+                  clipped ? "PE insert below minimum after clipping: not proper" : "PE insert in range: proper");
+        }
+    }
+}
+
 void test_degenerate(Env& e, bool is_long) {
     Rng rng(4);
     const std::string label = is_long ? "long" : "short";
@@ -530,7 +685,7 @@ void test_long_repeats(Env& e, const std::string& tech, double snp, double indel
         check(a.mapq == 0, label + ": MAPQ " + std::to_string(a.mapq));
         check(a.second_score >= a.score * 9 / 10, label + ": second score");
     }
-    // 4 kb of unique flank pick the right copy, with reduced confidence.
+    // 4 kb of unique flank pick the right copy.
     for (int i = 0; i < 40; ++i) {
         const Locus l = i & 1 ? Locus{0, kLongA - 4000, kLongA + kLongLen - 4000, (i & 2) != 0}
                               : Locus{1, kLongB - 4000, kLongB + kLongLen - 4000, (i & 2) != 0};
@@ -540,7 +695,7 @@ void test_long_repeats(Env& e, const std::string& tech, double snp, double indel
         check(a.is_mapped, label + ": mapped");
         if (!a.is_mapped) continue;
         check_record(e.ref, s.read, a, {l}, label);
-        check(a.mapq > 0 && a.mapq < 40, label + ": MAPQ " + std::to_string(a.mapq));
+        check(a.mapq >= 20, label + ": MAPQ " + std::to_string(a.mapq));
     }
 }
 
@@ -586,6 +741,7 @@ void test_long_gaps(Env& e, const std::string& tech) {
                 check_record(e.ref, s.read, a, {l}, label);
                 check(a.nm <= size && has_op(a, op, static_cast<uint32_t>(size)),
                       label + ": one gap, NM " + std::to_string(a.nm));
+                check(size > 400 ? a.mapq <= 10 : a.mapq >= 40, label + ": MAPQ " + std::to_string(a.mapq));
             }
         }
     }
@@ -615,6 +771,92 @@ void test_long_gaps(Env& e, const std::string& tech) {
     check(!align_long(e, partial).is_mapped, tech + " read aligned over less than half: unmapped");
 }
 
+// ---------------------------------------------------------------- long-read regressions
+
+// 70 identical 230 bp units put 70 anchors on every reference position of the array.
+void test_long_array(Tech tech, const std::string& name, double snp, double indel) {
+    Rng rng(30);
+    constexpr int kUnits = 70, kUnit = 230, kBeg = 100000, kArray = kUnits * kUnit;
+    std::string s = random_dna(rng, 250000);
+    const std::string unit = random_dna(rng, kUnit);
+    for (int i = 0; i < kUnits; ++i) s.replace(static_cast<size_t>(kBeg + i * kUnit), kUnit, unit);
+    Env e(make_reference({s}), tech);
+    double slowest = 0;
+    for (int i = 0; i < 12; ++i) {
+        const bool rev = i & 1;
+        const Locus l = i % 3 == 0   ? Locus{0, kBeg - 1000, kBeg + kArray + 1000, rev} // both flanks
+                        : i % 3 == 1 ? Locus{0, kBeg - 1000, kBeg + 14000, rev}         // one flank
+                                     : Locus{0, kBeg + 2100, kBeg + kArray + 1000, rev};
+        const Sim sim = mutate(e.ref, e.cfg, l, snp, indel, rng);
+        const auto start = std::chrono::steady_clock::now();
+        const Alignment a = align_long(e, sim.read);
+        slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        const std::string label = name + " 70-unit array";
+        check(a.is_mapped, label + ": mapped");
+        if (!a.is_mapped) continue;
+        check_record(e.ref, sim.read, a, {l}, label);
+        check(a.pos_0based == l.beg && a.pos_0based + a.ref_len == l.end, label + ": exact ends");
+        check(a.nm <= sim.edits * 1.05 + 5, label + ": NM " + std::to_string(a.nm) + " vs " + std::to_string(sim.edits) + " edits");
+    }
+    std::printf("  %s 70-unit array: slowest read %.3f s\n", name.c_str(), slowest);
+}
+
+void test_long_mapq(Tech tech, const std::string& name, double snp, double indel) {
+    Rng rng(31);
+    // A 6 kb transposon in five copies, an array of 14 identical 1 kb units, and on chr2 three
+    // tandem copies of 12 kb.
+    std::string s = random_dna(rng, 400000);
+    const std::string transposon = random_dna(rng, 6000), unit = random_dna(rng, 1000);
+    for (int i = 0; i < 5; ++i) s.replace(static_cast<size_t>(20000 + 40000 * i), 6000, transposon);
+    for (int i = 0; i < 14; ++i) s.replace(static_cast<size_t>(300000 + 1000 * i), 1000, unit);
+    std::string tandem = random_dna(rng, 60000);
+    for (const size_t at : {size_t{24000}, size_t{36000}}) tandem.replace(at, 12000, tandem, 12000, 12000);
+    Env e(make_reference({s, tandem}), tech);
+    for (int i = 0; i < 40; ++i) {
+        // Inside the first two 12 kb copies, a shift by +12 kb is a second identical 15 kb placement.
+        const int in_copy = 12000 + uniform(rng, 0, 24000 - kLongLen);
+        const Alignment tied = align_long(e, mutate(e.ref, e.cfg, {1, in_copy, in_copy + kLongLen, (i & 1) != 0}, snp, indel, rng).read);
+        check(tied.is_mapped && tied.mapq <= 3, name + " inside tandem copies: MAPQ " + std::to_string(tied.mapq));
+        const bool rev = i & 1;
+        const int beg = 20000 + 40000 * (i % 5) - uniform(rng, 0, 9000);
+        const Locus in_transposon{0, beg, beg + kLongLen, rev};
+        // 500 bp of flank on both sides fix the register; one unit over is only a shadow.
+        const Locus in_array{0, 299500, 299500 + kLongLen, rev};
+        for (const auto& [l, what] : {std::pair{in_transposon, " 6 kb transposon"}, {in_array, " shadow chains"}}) {
+            const Sim sim = mutate(e.ref, e.cfg, l, snp, indel, rng);
+            const Alignment a = align_long(e, sim.read);
+            check(a.is_mapped, name + what + ": mapped");
+            if (!a.is_mapped) continue;
+            check_record(e.ref, sim.read, a, {l}, name + what);
+            check(a.mapq >= 40, name + what + ": MAPQ " + std::to_string(a.mapq));
+        }
+    }
+}
+
+// 4,700 bp with a SNP every 14 bp hold no seed; an insertion and an offsetting deletion shift
+// the middle off the diagonal.
+void test_long_seed_poor(Env& e, const std::string& tech) {
+    Rng rng(32);
+    constexpr int kSpan = 4700, kShift = 20;
+    for (int i = 0; i < 6; ++i) {
+        const int beg = uniform(rng, 0, 600000 - kLongLen);
+        const Locus l{kUniqueContig, beg, beg + kLongLen, (i & 1) != 0};
+        std::string s = slice(e.ref, l);
+        int edits = 2 * kShift;
+        for (size_t at = 5000; at < 5000 + kSpan; at += 14, ++edits) s[at] = other_base(rng, s[at]);
+        s.erase(8700, kShift);
+        s.insert(6000, random_dna(rng, kShift));
+        const Sim sim = make_sim(s, l, edits);
+        const Alignment a = align_long(e, sim.read);
+        const std::string label = tech + " seed-poor 4,700 bp";
+        check(a.is_mapped, label + ": mapped");
+        if (!a.is_mapped) continue;
+        check_record(e.ref, sim.read, a, {l}, label);
+        check(a.nm <= edits * 1.05, label + ": NM " + std::to_string(a.nm) + " vs " + std::to_string(edits) + " edits");
+        check(a.mapq >= 40, label + ": MAPQ " + std::to_string(a.mapq));
+    }
+}
+
 template <class F>
 void section(const std::string& name, const F& run) {
     const int checks = g_checks, failures = g_failures;
@@ -632,6 +874,12 @@ int main() {
         section("short offsetting indels", [&] { test_short_offset_indels(e); });
         section("short divergent", [&] { test_short_divergent(e); });
         section("short repeats and rescue", [&] { test_short_repeats(e); });
+        section("short truncated search", [&] { test_short_truncated(); });
+        section("short forced end to end", [&] {
+            test_short_forced(e);
+            test_short_forced_margin();
+        });
+        section("short pair geometry", [&] { test_short_geometry(e); });
         section("short degenerate", [&] { test_degenerate(e, false); });
         section("short benchmark", [&] { bench_short(e); });
     }
@@ -643,6 +891,9 @@ int main() {
         section(t.name + " repeats", [&] { test_long_repeats(e, t.name, t.snp, t.indel); });
         section(t.name + " tandem repeats", [&] { test_long_tandem(tandem, t.tech, t.name, t.snp, t.indel); });
         section(t.name + " gaps", [&] { test_long_gaps(e, t.name); });
+        section(t.name + " 70-unit array", [&] { test_long_array(t.tech, t.name, t.snp, t.indel); });
+        section(t.name + " MAPQ", [&] { test_long_mapq(t.tech, t.name, t.snp, t.indel); });
+        section(t.name + " seed-poor interval", [&] { test_long_seed_poor(e, t.name); });
         section(t.name + " degenerate", [&] { test_degenerate(e, true); });
     }
     std::printf("total: %d checks, %d failures\n", g_checks, g_failures);

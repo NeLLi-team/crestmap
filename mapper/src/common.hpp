@@ -474,7 +474,7 @@ inline bool replay_cigar_nm(std::string_view ref_contig, int32_t pos_0based,
             for (uint32_t k = 0; k < len; ++k) {
                 const char a = oriented_seq[q + k];
                 const char b = ref_contig[r + k];
-                if (a != b) ++nm;
+                if (a != b || base_to_2bit(a) >= 4) ++nm;
             }
             q += len;
             r += len;
