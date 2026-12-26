@@ -11,7 +11,11 @@ namespace {
 constexpr int kQposBits = 27;          // oriented query position inside a packed anchor
 constexpr size_t kMinAnchors = 10;     // fewer anchors than this relaxes the occurrence cap
 constexpr size_t kMaxAnchors = 250000; // rarest minimizers first beyond this many
-constexpr size_t kMaxChains = 6;
+constexpr size_t kMaxChains = 32;
+constexpr double kTieFraction = 0.85;  // chains scoring this share of the best one are its ties
+constexpr uint8_t kAmbiguousMapq = 20; // reads below this report their ties
+constexpr int64_t kMinAligned = 25;    // aligned bases required at a given locus
+constexpr int64_t kMinMargin = 4000;   // reference searched on both sides of a given locus
 constexpr int kMaxGapLen = 12000;      // longest inter-anchor gap given to the DP
 constexpr int kLongGapLen = 4000;      // gaps beyond this get the narrower band
 constexpr int kMaxGapDiff = 400;       // largest length difference given to the DP
@@ -48,6 +52,13 @@ struct Seed {
     uint32_t count;
     uint32_t pos;
     uint8_t is_rev;
+};
+
+// Global reference interval [beg, end) on one strand that anchors are restricted to.
+struct Window {
+    uint64_t beg;
+    uint64_t end;
+    bool is_rev;
 };
 
 struct Cell {
@@ -88,7 +99,7 @@ bool key_is_rev(uint64_t key) noexcept { return (key >> 63) != 0; }
 // ---------------------------------------------------------------- anchors and chaining
 
 void collect_anchors(Work& work, const MinimizerIndex& idx, const std::vector<Minimizer>& mins,
-                     int read_len, const MapConfig& cfg) {
+                     int read_len, const MapConfig& cfg, const Window* window = nullptr) {
     size_t total = 0;
     for (const uint32_t cap : {cfg.max_occ, cfg.rescue_occ}) {
         work.seeds.clear();
@@ -117,6 +128,10 @@ void collect_anchors(Work& work, const MinimizerIndex& idx, const std::vector<Mi
         for (uint32_t i = s.beg; i < s.beg + s.count; ++i) {
             const uint64_t occ = idx.positions[i];
             const bool rev = occ_is_rev(occ) != (s.is_rev != 0);
+            if (window != nullptr && (rev != window->is_rev || occ_gpos(occ) < window->beg ||
+                                      occ_gpos(occ) >= window->end)) {
+                continue;
+            }
             const uint32_t q = rev ? static_cast<uint32_t>(read_len - idx.k) - s.pos : s.pos;
             work.keys.push_back((static_cast<uint64_t>(rev) << 63) | (occ_gpos(occ) << kQposBits) | q);
         }
@@ -218,9 +233,8 @@ bool competes(const Chain& c, const Chain& primary) noexcept {
     return 2 * overlap >= std::min(c.q_end - c.q_beg, primary.q_end - primary.q_beg);
 }
 
-// Greedily take the best chain over unused anchors, then the best ones that compete with it;
-// keeps the anchors of the first one.
-void extract_chains(Work& work, const Reference& ref, int k, int read_len, const MapConfig& cfg) {
+// Sort the possible chain ends by score, best first, and mark all anchors unused.
+void order_chain_ends(Work& work, const MapConfig& cfg) {
     const size_t n = work.anchors.size();
     work.chains.clear();
     work.path.clear();
@@ -232,31 +246,66 @@ void extract_chains(Work& work, const Reference& ref, int k, int read_len, const
     std::sort(work.order.begin(), work.order.end(), [&](uint32_t a, uint32_t b) {
         return work.score[a] != work.score[b] ? work.score[a] > work.score[b] : a < b;
     });
+}
+
+// Use up the unused anchors of the chain ending at `last`; they go to `path`, ascending, if given.
+Chain take_chain(Work& work, const Reference& ref, int k, int read_len, uint32_t last,
+                 std::vector<Anchor>* path) {
+    int32_t first = static_cast<int32_t>(last), at = first;
+    for (; at >= 0 && !work.visited[static_cast<size_t>(at)]; at = work.pred[static_cast<size_t>(at)]) {
+        work.visited[static_cast<size_t>(at)] = 1;
+        first = at;
+        if (path != nullptr) path->push_back(work.anchors[static_cast<size_t>(at)]);
+    }
+    if (path != nullptr) std::reverse(path->begin(), path->end());
+    const uint64_t key = work.keys[last];
+    Chain c{work.score[last] - (at >= 0 ? work.score[static_cast<size_t>(at)] : 0),
+            ref.contig_of(key_gpos(key)), key_is_rev(key),
+            work.anchors[static_cast<size_t>(first)].q, work.anchors[last].q + k,
+            work.anchors[static_cast<size_t>(first)].r, work.anchors[last].r + k};
+    if (c.is_rev) {
+        const int32_t q_beg = c.q_beg;
+        c.q_beg = read_len - c.q_end;
+        c.q_end = read_len - q_beg;
+    }
+    return c;
+}
+
+// Greedily take the best chain over unused anchors, then the best ones that compete with it;
+// keeps the anchors of the first one.
+void extract_chains(Work& work, const Reference& ref, int k, int read_len, const MapConfig& cfg) {
+    order_chain_ends(work, cfg);
     for (const uint32_t last : work.order) {
         if (work.visited[last]) continue;
         const bool primary = work.chains.empty();
-        int32_t first = static_cast<int32_t>(last), at = first;
-        for (; at >= 0 && !work.visited[static_cast<size_t>(at)]; at = work.pred[static_cast<size_t>(at)]) {
-            work.visited[static_cast<size_t>(at)] = 1;
-            first = at;
-            if (primary) work.path.push_back(work.anchors[static_cast<size_t>(at)]);
-        }
-        const int32_t score = work.score[last] - (at >= 0 ? work.score[static_cast<size_t>(at)] : 0);
-        if (score < cfg.min_chain_score) continue;
-        const uint64_t key = work.keys[last];
-        Chain c{score, ref.contig_of(key_gpos(key)), key_is_rev(key),
-                work.anchors[static_cast<size_t>(first)].q, work.anchors[last].q + k,
-                work.anchors[static_cast<size_t>(first)].r, work.anchors[last].r + k};
-        if (c.is_rev) {
-            const int32_t q_beg = c.q_beg;
-            c.q_beg = read_len - c.q_end;
-            c.q_end = read_len - q_beg;
-        }
+        const Chain c = take_chain(work, ref, k, read_len, last, primary ? &work.path : nullptr);
+        if (c.score < cfg.min_chain_score) continue;
         if (!primary && !competes(c, work.chains.front())) continue;
         work.chains.push_back(c);
         if (work.chains.size() == kMaxChains) break;
     }
-    std::reverse(work.path.begin(), work.path.end());
+}
+
+// Among the chains that tie with the best one, keep the one that starts closest to the
+// contig-local position `pos`: neighboring copies of a tandem repeat share the search window.
+void extract_chain_at(Work& work, const Reference& ref, int k, int read_len, int32_t pos,
+                      const MapConfig& cfg) {
+    order_chain_ends(work, cfg);
+    if (work.order.empty()) return;
+    const int min_score = static_cast<int>(kTieFraction * work.score[work.order.front()]);
+    int64_t closest = std::numeric_limits<int64_t>::max();
+    std::vector<Anchor> path;
+    for (const uint32_t last : work.order) {
+        if (work.score[last] < min_score || closest == 0) break;
+        if (work.visited[last]) continue;
+        path.clear();
+        const Chain c = take_chain(work, ref, k, read_len, last, &path);
+        const int64_t distance = std::abs(int64_t{c.r_beg} - pos);
+        if (c.score < min_score || distance >= closest) continue;
+        closest = distance;
+        work.chains.assign(1, c);
+        work.path.swap(path);
+    }
 }
 
 // In tandem repeats a chain can hop to a neighboring repeat unit and back, which forces a
@@ -493,6 +542,33 @@ int cigar_score(const Alignment& aln, int aligned, const MapConfig& cfg) noexcep
     return cfg.match * (aligned - mismatches) - cfg.mismatch * mismatches - gap_cost;
 }
 
+// Base-level alignment of `read` along the chain in work.path; leaves `out` unmapped when fewer
+// than `min_aligned` bases align or the replay check fails.
+void emit_chain(Work& work, const Reference& ref, const FastqRead& read, const Chain& chain, int k,
+                int64_t min_aligned, const MapConfig& cfg, Alignment& out, ThreadScratch& scratch) {
+    std::string_view seq = read.seq;
+    if (chain.is_rev) {
+        revcomp_into(read.seq, scratch.rc1);
+        seq = scratch.rc1;
+    }
+    const std::string_view contig = ref.contig_view(chain.cid);
+    drop_detours(work.path);
+    align_path(work, contig, seq, k, cfg, out);
+    int64_t aligned = 0;
+    for (const uint32_t c : out.cigar) {
+        if (cigar_op(c) == CIGAR_M) aligned += cigar_len(c);
+    }
+    if (aligned < min_aligned ||
+        !replay_cigar_nm(contig, out.pos_0based, seq, out.cigar, out.ref_len, out.nm)) {
+        out.reset();
+        return;
+    }
+    out.contig_id = chain.cid;
+    out.is_rev = chain.is_rev;
+    out.is_mapped = true;
+    out.score = cigar_score(out, static_cast<int>(aligned), cfg);
+}
+
 // ---------------------------------------------------------------- MAPQ
 
 // The same relative margin means more on a longer chain, so it is weighted by the root of the
@@ -514,12 +590,18 @@ void set_mapq(const Work& work, int k, Alignment& out) noexcept {
     if (work.forced_gap) out.mapq = std::min(out.mapq, kForcedGapMapq);
 }
 
+bool usable_length(const FastqRead& read, int k) noexcept {
+    return read.seq.size() >= static_cast<size_t>(k) && read.seq.size() < (size_t{1} << kQposBits);
+}
+
 }  // namespace
 
 void align_long_read(const Reference& ref, const MinimizerIndex& idx, const FastqRead& read,
-                     const MapConfig& cfg, Alignment& out, ThreadScratch& scratch) {
+                     const MapConfig& cfg, Alignment& out, ThreadScratch& scratch,
+                     std::vector<CandidateHit>* ties) {
     out.reset();
-    if (read.seq.size() < static_cast<size_t>(idx.k) || read.seq.size() >= (size_t{1} << kQposBits)) return;
+    if (ties != nullptr) ties->clear();
+    if (!usable_length(read, idx.k)) return;
     const int len = static_cast<int>(read.seq.size());
     Work& work = thread_work();
     extract_minimizers(read.seq, idx.k, idx.w, scratch.mins1);
@@ -527,30 +609,42 @@ void align_long_read(const Reference& ref, const MinimizerIndex& idx, const Fast
     chain_anchors(work, ref, idx.k, cfg);
     extract_chains(work, ref, idx.k, len, cfg);
     if (work.chains.empty()) return;
-
-    const Chain& primary = work.chains.front();
-    std::string_view seq = read.seq;
-    if (primary.is_rev) {
-        revcomp_into(read.seq, scratch.rc1);
-        seq = scratch.rc1;
-    }
-    const std::string_view contig = ref.contig_view(primary.cid);
-    drop_detours(work.path);
-    align_path(work, contig, seq, idx.k, cfg, out);
-    int64_t aligned = 0;
-    for (const uint32_t c : out.cigar) {
-        if (cigar_op(c) == CIGAR_M) aligned += cigar_len(c);
-    }
-    if (aligned * 2 < len ||
-        !replay_cigar_nm(contig, out.pos_0based, seq, out.cigar, out.ref_len, out.nm)) {
-        out.reset();
-        return;
-    }
-    out.contig_id = primary.cid;
-    out.is_rev = primary.is_rev;
-    out.is_mapped = true;
-    out.score = cigar_score(out, static_cast<int>(aligned), cfg);
+    emit_chain(work, ref, read, work.chains.front(), idx.k, (int64_t{len} + 1) / 2, cfg, out, scratch);
+    if (!out.is_mapped) return;
     set_mapq(work, idx.k, out);
+
+    if (ties == nullptr || out.mapq >= kAmbiguousMapq || work.chains.size() < 2) return;
+    const int min_score = static_cast<int>(kTieFraction * work.chains.front().score);
+    for (const Chain& c : work.chains) {
+        // Chains that start at one reference position are the same locus to emit_long_read_at.
+        const bool known = std::any_of(ties->begin(), ties->end(), [&](const CandidateHit& t) {
+            return t.cid == c.cid && t.pos_0based == c.r_beg && t.is_rev == c.is_rev;
+        });
+        if (c.score >= min_score && !known) ties->push_back({c.cid, c.r_beg, c.score, c.is_rev, false});
+    }
+}
+
+void emit_long_read_at(const Reference& ref, const MinimizerIndex& idx, const FastqRead& read,
+                       const CandidateHit& chosen, const MapConfig& cfg, uint8_t resolved_mapq,
+                       Alignment& out, ThreadScratch& scratch) {
+    out.reset();
+    if (chosen.cid < 0 || !usable_length(read, idx.k)) return;
+    const int len = static_cast<int>(read.seq.size());
+    const Contig& contig = ref.contigs[static_cast<size_t>(chosen.cid)];
+    const int64_t margin = std::max<int64_t>(kMinMargin, len / 2);
+    const int64_t beg = std::max<int64_t>(0, chosen.pos_0based - margin);
+    const int64_t end = std::min<int64_t>(contig.length, int64_t{chosen.pos_0based} + len + margin + 1);
+    if (beg >= end) return;
+    const Window window{contig.offset + static_cast<uint64_t>(beg), contig.offset + static_cast<uint64_t>(end),
+                        chosen.is_rev};
+    Work& work = thread_work();
+    extract_minimizers(read.seq, idx.k, idx.w, scratch.mins1);
+    collect_anchors(work, idx, scratch.mins1, len, cfg, &window);
+    chain_anchors(work, ref, idx.k, cfg);
+    extract_chain_at(work, ref, idx.k, len, chosen.pos_0based, cfg);
+    if (work.chains.empty()) return;
+    emit_chain(work, ref, read, work.chains.front(), idx.k, (int64_t{len} + 1) / 2, cfg, out, scratch);
+    if (out.is_mapped) out.mapq = work.forced_gap ? std::min(resolved_mapq, kForcedGapMapq) : resolved_mapq;
 }
 
 }  // namespace crestmap

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <tuple>
 
 // Vector values never cross a translation-unit boundary, so the ABI note is irrelevant.
 #pragma GCC diagnostic ignored "-Wpsabi"
@@ -28,11 +29,13 @@ constexpr uint8_t kRefSentinel = 2;
 
 constexpr size_t kMaxHits = 3000;     // seed-hit budget per read, spent rarest seed first
 constexpr size_t kMinSeedsUsed = 4;   // seeds always used before the hit budget applies
-constexpr uint32_t kRepeatOcc = 5000; // last-resort occurrence cap for satellite reads
+constexpr uint32_t kRepeatOcc = 1000; // occurrence cap tried between the normal and the rescue cap
 constexpr size_t kMinSeeds = 10;      // fewer usable seeds than this relaxes the cap
 constexpr size_t kMaxScreened = 128;  // clusters screened, ranked with mate support
+constexpr size_t kMaxRepeatHits = 12000;   // both budgets for reads that need seeds above the
+constexpr size_t kMaxRepeatScreened = 256; // normal occurrence cap
 constexpr size_t kMaxSolo = 16;       // clusters always screened on their own coverage
-constexpr size_t kMaxDp = 100;        // clusters per read given to the banded DP
+constexpr size_t kMaxDp = 100;        // clusters per non-repetitive read given to the banded DP
 constexpr int kDenseSpan = 12;        // three mismatches within this many bases suggest a gap
 constexpr int kDpSlack = 40;          // skip DP that cannot come this close to the best score
 constexpr int kClusterGap = 12;       // max diagonal step inside one cluster
@@ -40,10 +43,15 @@ constexpr int kClusterSpan = 24;      // max diagonal spread of one cluster
 constexpr int64_t kSameLocus = 30;    // placements this close are one locus
 constexpr int kUnpairedPenalty = 25;
 constexpr int kMaxIsizePenalty = 20;
-constexpr int kMaxAnchors = 8;        // rescue anchors per mate
+constexpr size_t kMaxAnchors = 8;     // rescue anchors per mate
+constexpr size_t kMaxTiedAnchors = 32; // the same when many tie for best and no pair is concordant
 constexpr int kRescueK = 10;
 constexpr int kRescueSlots = 2048;    // power of two
 constexpr int kNoScore = -(1 << 28);
+constexpr uint8_t kAmbiguousMapq = 20; // pairs with a mate below this report their ties
+constexpr size_t kMaxTies = 96;
+constexpr size_t kMinTiesPerMate = 8;  // loci of either mate combined when the pair is not concordant
+constexpr int kTieSlack = 18;          // ties score at most this far below the chosen pair
 
 struct Seed {
     uint32_t occ;
@@ -90,9 +98,11 @@ struct Mate {
     std::vector<Cluster> clusters;
     std::vector<Candidate> cands;
     int best = kNoScore;
+    bool repetitive = false; // seeded above the normal occurrence cap
     // Repeats can hide equally good placements from the search; these bound what was missed.
     int unseen = kNoScore; // highest score possible at a locus none of the seed hits point to
     int dropped_cov = 0;   // best seed coverage among the clusters that were not scored
+    int unrescued = kNoScore; // best score among the anchors around which rescue did not look
     // k-mer lookup used by mate rescue, one per orientation
     std::array<bool, 2> has_kmers{};
     std::array<std::array<uint16_t, kRescueSlots>, 2> slot{}; // qpos + 1
@@ -115,6 +125,7 @@ struct Work {
     int bonus_clip = -1;
     std::vector<int16_t> trace;
     std::vector<uint16_t> diag_hist;
+    std::vector<TiedPair> pairs; // near-tied pairs before duplicates are dropped
 };
 
 Work& thread_work() {
@@ -134,6 +145,7 @@ void prepare_mate(Mate& m, const FastqRead& read, std::string& rc_buf) {
     m.best = kNoScore;
     m.unseen = kNoScore;
     m.dropped_cov = 0;
+    m.unrescued = kNoScore;
     m.has_kmers = {false, false};
     const size_t n = read.seq.size();
     for (size_t s = 0; s < 2; ++s) {
@@ -464,16 +476,19 @@ void collect_hits(Work& work, Mate& m, const MinimizerIndex& idx, const MapConfi
                   const std::vector<Minimizer>& mins) {
     work.hits.clear();
     size_t usable = 0;
-    for (const uint32_t cap : {cfg.max_occ, cfg.rescue_occ, kRepeatOcc}) {
+    const uint32_t sat_cap = cfg.rescue_occ == UINT32_MAX ? UINT32_MAX : cfg.rescue_occ + 1;
+    for (const uint32_t cap : {cfg.max_occ, kRepeatOcc, cfg.rescue_occ, sat_cap}) {
         if (usable >= kMinSeeds) break;
         while (usable < m.seeds.size() && m.seeds[usable].occ <= cap) ++usable;
     }
+    m.repetitive = usable > 0 && m.seeds[usable - 1].occ > cfg.max_occ;
+    const size_t max_hits = m.repetitive ? kMaxRepeatHits : kMaxHits;
     const uint32_t len = static_cast<uint32_t>(m.len);
     const uint32_t k = static_cast<uint32_t>(idx.k);
     size_t complete = 0; // seeds used with all of their occurrences; the index caps the others
     for (size_t i = 0; i < usable; ++i) {
         const Seed& s = m.seeds[i];
-        if (i >= kMinSeedsUsed && work.hits.size() + s.occ > kMaxHits) break;
+        if (i >= kMinSeedsUsed && work.hits.size() + s.occ > max_hits) break;
         for (uint32_t j = 0; j < s.occ; ++j) {
             const uint64_t occ = idx.positions[s.beg + j];
             const bool rev = occ_is_rev(occ) != (s.is_rev != 0);
@@ -564,11 +579,11 @@ void link_clusters(Mate& a, Mate& b, const InsertStats& st) {
 
 // Pick the clusters worth screening: most joint coverage with the mate, plus the best few
 // on their own coverage.
-void select_clusters(Work& work, const std::vector<Cluster>& cls) {
+void select_clusters(Work& work, const std::vector<Cluster>& cls, size_t max_screened) {
     std::vector<uint32_t>& order = work.order;
     order.resize(cls.size());
     for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
-    if (order.size() <= kMaxScreened) return;
+    if (order.size() <= max_screened) return;
     const auto keep_top = [&](std::vector<uint32_t>& v, size_t n, const auto& key) {
         std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n), v.end(),
                          [&](uint32_t a, uint32_t b) {
@@ -579,7 +594,7 @@ void select_clusters(Work& work, const std::vector<Cluster>& cls) {
     };
     work.solo = order;
     keep_top(work.solo, kMaxSolo, [](const Cluster& c) { return c.cov; });
-    keep_top(order, kMaxScreened - kMaxSolo, [](const Cluster& c) { return c.cov + c.mate_cov; });
+    keep_top(order, max_screened - kMaxSolo, [](const Cluster& c) { return c.cov + c.mate_cov; });
     order.insert(order.end(), work.solo.begin(), work.solo.end());
     std::sort(order.begin(), order.end());
     order.erase(std::unique(order.begin(), order.end()), order.end());
@@ -592,7 +607,7 @@ int min_report_score(int len, const MapConfig& cfg) noexcept {
 // Score the seed clusters of one read; fills m.cands in (strand, diagonal) order.
 void score_candidates(Work& work, Mate& m, const Reference& ref, const MapConfig& cfg) {
     if (m.clusters.empty()) return;
-    select_clusters(work, m.clusters);
+    select_clusters(work, m.clusters, m.repetitive ? kMaxRepeatScreened : kMaxScreened);
     if (work.order.size() < m.clusters.size()) {
         size_t next = 0;
         for (uint32_t i = 0; i < m.clusters.size(); ++i) {
@@ -620,7 +635,7 @@ void score_candidates(Work& work, Mate& m, const Reference& ref, const MapConfig
         const int pa = m.cands[a].potential, pb = m.cands[b].potential;
         return pa != pb ? pa > pb : a < b;
     });
-    if (order.size() > kMaxDp) order.resize(kMaxDp);
+    if (!m.repetitive && order.size() > kMaxDp) order.resize(kMaxDp);
     for (const uint32_t i : order) {
         Candidate& c = m.cands[i];
         if (c.potential < m.best - kDpSlack) break;
@@ -651,15 +666,19 @@ int isize_penalty(double isize, const InsertStats& st) noexcept {
     return static_cast<int>(std::min<double>(kMaxIsizePenalty, 0.5 * (z * z - 2.25)) + 0.5);
 }
 
+// Joint score of a candidate of `a` and one of `b`; kNoScore when they are not concordant.
+int concordant_score(const Mate& a, const Mate& b, const Candidate& ca, const Candidate& cb,
+                     const InsertStats& st) noexcept {
+    if (ca.cid != cb.cid || ca.is_rev == cb.is_rev) return kNoScore;
+    const int64_t isize = ca.is_rev ? ca.gdiag + a.len - cb.gdiag : cb.gdiag + b.len - ca.gdiag;
+    if (isize < st.min_isize || isize > st.max_isize) return kNoScore;
+    return ca.score + cb.score - isize_penalty(static_cast<double>(isize), st);
+}
+
 void link_pair(Mate& a, Mate& b, size_t ia, size_t ib, const InsertStats& st) {
     Candidate& ca = a.cands[ia];
     Candidate& cb = b.cands[ib];
-    const Candidate& fwd = ca.is_rev ? cb : ca;
-    const Candidate& rev = ca.is_rev ? ca : cb;
-    const int rev_len = ca.is_rev ? a.len : b.len;
-    const int64_t isize = rev.gdiag + rev_len - fwd.gdiag;
-    if (ca.cid != cb.cid || isize < st.min_isize || isize > st.max_isize) return;
-    const int score = ca.score + cb.score - isize_penalty(static_cast<double>(isize), st);
+    const int score = concordant_score(a, b, ca, cb, st);
     if (score > ca.pair_score) {
         ca.pair_score = score;
         ca.mate = static_cast<int32_t>(ib);
@@ -782,23 +801,30 @@ int rescue_mate(Work& work, Mate& m, const Candidate& anchor, int anchor_len, co
 void rescue_partners(Work& work, Mate& a, Mate& b, const Reference& ref, const InsertStats& st,
                      const MapConfig& cfg, int best_pair) {
     const int perfect = b.len * cfg.match;
-    const size_t n = a.cands.size(); // candidates added below are not anchors
-    std::array<size_t, kMaxAnchors> anchors{};
-    size_t count = 0;
-    for (size_t i = 0; i < n; ++i) {
+    std::vector<uint32_t>& anchors = work.order;
+    anchors.clear();
+    for (uint32_t i = 0; i < a.cands.size(); ++i) {
         const Candidate& c = a.cands[i];
         if (c.score + perfect < best_pair) continue;
         if (c.pair_score - c.score >= std::max(b.best, perfect * 3 / 4) - kUnpairedPenalty) continue;
-        size_t at = count;
-        while (at > 0 && a.cands[anchors[at - 1]].score < c.score) --at;
-        if (at >= anchors.size()) continue;
-        count = std::min(count + 1, anchors.size());
-        for (size_t j = count - 1; j > at; --j) anchors[j] = anchors[j - 1];
-        anchors[at] = i;
+        anchors.push_back(i);
     }
-    for (size_t j = 0; j < count; ++j) {
-        const int added = rescue_mate(work, b, a.cands[anchors[j]], a.len, ref, st, cfg);
-        if (added >= 0) link_pair(a, b, anchors[j], static_cast<size_t>(added), st);
+    if (anchors.size() > kMaxAnchors) {
+        std::sort(anchors.begin(), anchors.end(), [&](uint32_t x, uint32_t y) {
+            const int sx = a.cands[x].score, sy = a.cands[y].score;
+            return sx != sy ? sx > sy : x < y;
+        });
+        size_t count = kMaxAnchors;
+        if (best_pair == kNoScore) {
+            const size_t limit = std::min(anchors.size(), kMaxTiedAnchors);
+            while (count < limit && a.cands[anchors[count]].score >= a.best - kTieSlack) ++count;
+        }
+        if (count < anchors.size()) a.unrescued = a.cands[anchors[count]].score;
+        anchors.resize(count);
+    }
+    for (const uint32_t i : anchors) {
+        const int added = rescue_mate(work, b, a.cands[i], a.len, ref, st, cfg);
+        if (added >= 0) link_pair(a, b, i, static_cast<size_t>(added), st);
     }
 }
 
@@ -910,8 +936,9 @@ void emit_single(Work& work, const Mate& m, const Reference& ref, const MapConfi
     out.mapq = placement_mapq(ch, hidden_score(m, c, cfg), c.score - out.score);
 }
 
-// A placement hidden from `m` pairs either with one hidden from its partner or with none: the
-// surroundings of the partner's visible placements are covered by mate rescue.
+// A placement hidden from `m` pairs either with one hidden from its partner or with none: mate
+// rescue covers the surroundings of the partner's visible placements. Where it ran out of
+// anchors, a mate that only rescue could place may fit just as well next to a skipped one.
 void emit_paired(Work& work, const Mate& m, size_t chosen, const Mate& partner, size_t partner_chosen,
                  const Reference& ref, const MapConfig& cfg, Alignment& out) {
     const Candidate& c = m.cands[chosen];
@@ -923,8 +950,10 @@ void emit_paired(Work& work, const Mate& m, size_t chosen, const Mate& partner, 
     emit(work, m, c, ref, cfg, out);
     if (!out.is_mapped) return;
     out.second_score = alone.second;
-    const int hidden = hidden_score(m, c, cfg) +
-                       std::max(hidden_score(partner, partner.cands[partner_chosen], cfg), unpaired);
+    const Candidate& other = partner.cands[partner_chosen];
+    int hidden = hidden_score(m, c, cfg) + std::max(hidden_score(partner, other, cfg), unpaired);
+    if (other.cov == 0) hidden = std::max(hidden, m.unrescued + other.score);
+    if (c.cov == 0) hidden = std::max(hidden, partner.unrescued + c.score);
     out.mapq = placement_mapq(ch, hidden, c.score - out.score);
 }
 
@@ -936,6 +965,107 @@ bool is_concordant(const Alignment& a, const Alignment& b, const InsertStats& st
     const Alignment& rev = a.is_rev ? a : b;
     const int64_t isize = int64_t{rev.pos_0based} + rev.ref_len - fwd.pos_0based;
     return fwd.pos_0based <= rev.pos_0based && isize >= st.min_isize && isize <= st.max_isize;
+}
+
+// ---------------------------------------------------------------- ties
+
+bool same_locus(const CandidateHit& a, const CandidateHit& b) noexcept {
+    return a.is_rev == b.is_rev && a.cid == b.cid &&
+           std::abs(int64_t{a.pos_0based} - b.pos_0based) <= kSameLocus;
+}
+
+bool by_strand_and_diagonal(const Candidate* a, const Candidate* b) noexcept {
+    return a->is_rev != b->is_rev ? b->is_rev : a->gdiag < b->gdiag;
+}
+
+// Fill `ties` with the chosen pair (ia, ib) and then the distinct pairs that score close to it,
+// best first: concordant ones and, unless the chosen pair is `proper`, free combinations of the
+// best loci of both mates. A mate without candidates takes part as an empty hit.
+void collect_ties(Work& work, size_t ia, size_t ib, bool proper, const Reference& ref,
+                  const InsertStats& st, std::vector<TiedPair>& ties) {
+    static constexpr Candidate kAbsent{.score = 0};
+    const Mate& a = work.mate[0];
+    const Mate& b = work.mate[1];
+    const auto to_hit = [&](const Candidate& c) {
+        if (c.cid < 0) return CandidateHit{};
+        const int64_t offset = static_cast<int64_t>(ref.contigs[static_cast<size_t>(c.cid)].offset);
+        return CandidateHit{c.cid, static_cast<int32_t>(c.gdiag - offset), c.score, c.is_rev, c.ungapped};
+    };
+    const auto to_pair = [&](const Candidate& ca, const Candidate& cb) {
+        const int joint = concordant_score(a, b, ca, cb, st);
+        const bool concordant = joint != kNoScore;
+        return TiedPair{to_hit(ca), to_hit(cb), concordant ? joint : ca.score + cb.score - kUnpairedPenalty,
+                        concordant};
+    };
+    ties.push_back(to_pair(a.cands.empty() ? kAbsent : a.cands[ia], b.cands.empty() ? kAbsent : b.cands[ib]));
+    const int min_score = ties[0].pair_score - kTieSlack;
+
+    // Only candidates that can reach the minimum with the best partner.
+    const auto shortlist = [&](const Mate& m, const Mate& partner) {
+        std::vector<const Candidate*> list;
+        const int partner_best = partner.cands.empty() ? 0 : partner.best;
+        for (const Candidate& c : m.cands) {
+            if (c.score + partner_best >= min_score) list.push_back(&c);
+        }
+        if (m.cands.empty()) list.push_back(&kAbsent);
+        std::sort(list.begin(), list.end(), by_strand_and_diagonal);
+        return list;
+    };
+    std::vector<const Candidate*> list_a = shortlist(a, b), list_b = shortlist(b, a);
+    std::vector<TiedPair>& pairs = work.pairs;
+    pairs.clear();
+    for (const Candidate* ca : list_a) {
+        Candidate from; // leftmost concordant partner
+        from.is_rev = !ca->is_rev;
+        from.gdiag = ca->is_rev ? ca->gdiag + a.len - st.max_isize : ca->gdiag + st.min_isize - b.len;
+        const int64_t last = from.gdiag + st.max_isize - st.min_isize;
+        for (auto it = std::lower_bound(list_b.begin(), list_b.end(), &from, by_strand_and_diagonal);
+             it != list_b.end() && (*it)->is_rev == from.is_rev && (*it)->gdiag <= last; ++it) {
+            const TiedPair p = to_pair(*ca, **it);
+            if (p.proper && p.pair_score >= min_score) pairs.push_back(p);
+        }
+    }
+    if (!proper) {
+        const auto keep_best_loci = [](std::vector<const Candidate*>& list) {
+            std::stable_sort(list.begin(), list.end(),
+                             [](const Candidate* x, const Candidate* y) { return x->score > y->score; });
+            size_t kept = 0;
+            for (size_t i = 0; i < list.size() && kept < kMaxTies; ++i) {
+                const auto end = list.begin() + static_cast<std::ptrdiff_t>(kept);
+                if (std::none_of(list.begin(), end, [&](const Candidate* c) { return same_locus(*c, *list[i]); })) {
+                    list[kept++] = list[i];
+                }
+            }
+            list.resize(kept);
+        };
+        keep_best_loci(list_a);
+        keep_best_loci(list_b);
+        // Both mates get alternatives; one with few loci leaves its share to the other.
+        size_t nb = std::min(list_b.size(), kMinTiesPerMate);
+        const size_t na = std::min(list_a.size(), kMaxTies / std::max<size_t>(1, nb));
+        nb = std::min(list_b.size(), kMaxTies / std::max<size_t>(1, na));
+        for (size_t i = 0; i < na; ++i) {
+            for (size_t j = 0; j < nb; ++j) {
+                const TiedPair p = to_pair(*list_a[i], *list_b[j]);
+                if (p.pair_score >= min_score) pairs.push_back(p);
+            }
+        }
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const TiedPair& x, const TiedPair& y) {
+        const auto key = [](const TiedPair& p) {
+            return std::tuple(-p.pair_score, p.r1.cid, p.r1.pos_0based, p.r1.is_rev, p.r2.cid,
+                              p.r2.pos_0based, p.r2.is_rev);
+        };
+        return key(x) < key(y);
+    });
+    for (const TiedPair& p : pairs) {
+        if (ties.size() == kMaxTies) break;
+        if (std::none_of(ties.begin(), ties.end(), [&](const TiedPair& t) {
+                return same_locus(t.r1, p.r1) && same_locus(t.r2, p.r2);
+            })) {
+            ties.push_back(p);
+        }
+    }
 }
 
 }  // namespace
@@ -956,7 +1086,9 @@ void align_short_single(const Reference& ref, const MinimizerIndex& idx, const F
 
 void align_short_pair(const Reference& ref, const MinimizerIndex& idx, const FastqRead& r1,
                       const FastqRead& r2, const InsertStats& isize, const MapConfig& cfg,
-                      Alignment& out1, Alignment& out2, ThreadScratch& scratch) {
+                      Alignment& out1, Alignment& out2, ThreadScratch& scratch,
+                      std::vector<TiedPair>* ties) {
+    if (ties != nullptr) ties->clear();
     if (r1.seq.empty() || r2.seq.empty() || r1.seq.size() > kMaxShortLen ||
         r2.seq.size() > kMaxShortLen) {
         align_short_single(ref, idx, r1, cfg, out1, scratch);
@@ -996,9 +1128,15 @@ void align_short_pair(const Reference& ref, const MinimizerIndex& idx, const Fas
     rescue_partners(work, a, b, ref, isize, cfg, best_pair);
     if (seeded_a != 0 || !b.cands.empty()) rescue_partners(work, b, a, ref, isize, cfg, best_pair);
 
+    const auto report_ties = [&](size_t ia, size_t ib, bool proper) {
+        if (ties == nullptr || (a.cands.empty() && b.cands.empty())) return;
+        if (out1.mapq >= kAmbiguousMapq && out2.mapq >= kAmbiguousMapq) return;
+        collect_ties(work, ia, ib, proper, ref, isize, *ties);
+    };
     if (a.cands.empty() || b.cands.empty()) {
         emit_single(work, a, ref, cfg, out1);
         emit_single(work, b, ref, cfg, out2);
+        report_ties(best_index(a), best_index(b), false);
         return;
     }
     size_t ia = best_pair_index();
@@ -1013,6 +1151,32 @@ void align_short_pair(const Reference& ref, const MinimizerIndex& idx, const Fas
     emit_paired(work, a, ia, b, ib, ref, cfg, out1);
     emit_paired(work, b, ib, a, ia, ref, cfg, out2);
     out1.proper_pair = out2.proper_pair = proper && is_concordant(out1, out2, isize);
+    report_ties(ia, ib, proper);
+}
+
+void align_short_locus(const Reference& ref, const FastqRead& read, const CandidateHit& hit,
+                       const MapConfig& cfg, Alignment& out, ThreadScratch& scratch) {
+    out.reset();
+    if (hit.cid < 0 || read.seq.empty() || read.seq.size() > kMaxShortLen) return;
+    Work& work = thread_work();
+    Mate& m = work.mate[0];
+    prepare_mate(m, read, scratch.rc1);
+    const int64_t gdiag = static_cast<int64_t>(ref.contigs[static_cast<size_t>(hit.cid)].offset) + hit.pos_0based;
+    // Rescoring the diagonal keeps the result independent of the score stored in the hit.
+    Candidate c = evaluate_diagonal(m, ref, hit.cid, hit.is_rev, gdiag, gdiag, hit.ungapped, cfg);
+    c.ungapped = c.ungapped && hit.ungapped;
+    emit(work, m, c, ref, cfg, out);
+}
+
+void emit_short_pair_at(const Reference& ref, const FastqRead& r1, const FastqRead& r2,
+                        const TiedPair& chosen, const InsertStats& isize, const MapConfig& cfg,
+                        uint8_t resolved_mapq1, uint8_t resolved_mapq2, Alignment& out1,
+                        Alignment& out2, ThreadScratch& scratch) {
+    align_short_locus(ref, r1, chosen.r1, cfg, out1, scratch);
+    align_short_locus(ref, r2, chosen.r2, cfg, out2, scratch);
+    if (out1.is_mapped) out1.mapq = resolved_mapq1;
+    if (out2.is_mapped) out2.mapq = resolved_mapq2;
+    out1.proper_pair = out2.proper_pair = chosen.proper && is_concordant(out1, out2, isize);
 }
 
 }  // namespace crestmap

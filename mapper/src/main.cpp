@@ -89,15 +89,17 @@ void write_resolved(FILE* output, size_t n, size_t batch_size, size_t chunk_size
     }
 }
 
-// The FASTQ reader reuses batch slots, so even a short read can own a large
-// buffer. These capacities belong to fixed input slots, independent of scheduling.
-uint64_t retained_bytes(const FastqRead& read, const Alignment& aln) {
+// Drop spare capacity from reused FASTQ slots before retaining a read.
+uint64_t compact_read(FastqRead& read, const Alignment& aln) {
+    read.name.shrink_to_fit();
+    read.seq.shrink_to_fit();
+    read.qual.shrink_to_fit();
     return read.name.capacity() + read.seq.capacity() + read.qual.capacity() +
            aln.cigar.capacity() * sizeof(uint32_t);
 }
 
-// Allow one extra byte per candidate base for sparse edits and vector growth.
-constexpr uint64_t pending_budget = 4'500'000'000;
+constexpr uint64_t pending_budget = 8'000'000'000;
+constexpr size_t pending_limit = 4'000'000;
 constexpr size_t span_bytes = 16;  // Profiles::Span in resolve.cpp
 
 void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfig& cfg,
@@ -159,10 +161,11 @@ void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfi
                     auto& [a, b] = alignments[i];
                     std::vector<TiedPair> ties;
                     align_short_pair(ref, index, left[i], right[i], stats, cfg, a, b, scratch, &ties);
-                    if (a.mapq >= 20 && b.mapq >= 20) {
+                    if (ties.size() < 2) {
                         append_pair(ref, left[i], right[i], a, b, chunk.sam, line, scratch.rc1);
-                        chunk.confident.push_back(i);
+                        if (a.mapq >= 20 && b.mapq >= 20) chunk.confident.push_back(i);
                     } else {
+                        ties.shrink_to_fit();
                         chunk.pending.push_back({std::move(left[i]), std::move(right[i]),
                                                  std::move(a), std::move(b), std::move(ties)});
                     }
@@ -174,16 +177,20 @@ void map_pairs(const Reference& ref, const MinimizerIndex& index, const MapConfi
             for (size_t i : chunk.confident) {
                 const auto& [a, b] = alignments[i];
                 evidence.add_alignment(ref, left[i], a);
-                evidence.add_alignment(ref, right[i], b);
+                uint64_t elo = 0, ehi = 0;
+                if (a.is_mapped && a.contig_id >= 0 && a.ref_len > 0) {
+                    elo = ref.contigs[a.contig_id].offset + a.pos_0based;
+                    ehi = elo + a.ref_len;
+                }
+                evidence.add_alignment(ref, right[i], b, false, elo, ehi);
             }
             for (auto& r : chunk.pending) {
-                const size_t bases = r.r1.seq.size() + r.r2.seq.size();
-                pending_bytes += sizeof(r) + retained_bytes(r.r1, r.init1) +
-                                 retained_bytes(r.r2, r.init2) + r.ties.capacity() * sizeof(TiedPair) +
-                                 r.ties.size() * (2 * span_bytes + bases);
+                pending_bytes += sizeof(r) + compact_read(r.r1, r.init1) +
+                                 compact_read(r.r2, r.init2) + r.ties.capacity() * sizeof(TiedPair) +
+                                 r.ties.size() * (2 * span_bytes + 48);
                 ambig.push_back(std::move(r));
+                if (ambig.size() >= pending_limit || pending_bytes >= pending_budget) flush();
             }
-            if (ambig.size() >= 2'500'000 || pending_bytes >= pending_budget) flush();
         }
     }
     flush();
@@ -220,22 +227,23 @@ void map_long(const Reference& ref, const MinimizerIndex& index, const MapConfig
             for (size_t i = 0; i < n; ++i) {
                 auto& aln = alignments[i];
                 align_long_read(ref, index, reads[i], cfg, aln, scratch, &ties[i]);
-                if (aln.mapq >= 20)
+                if (ties[i].size() < 2)
                     format_sam_record(ref, reads[i], aln, nullptr, false, false, lines[i], scratch.rc1);
             }
         }
         for (size_t i = 0; i < n; ++i) {
             auto& aln = alignments[i];
-            if (aln.mapq >= 20) {
+            if (ties[i].size() < 2) {
                 write_sam(output, lines[i]);
-                evidence.add_alignment(ref, reads[i], aln, true);
+                if (aln.mapq >= 20) evidence.add_alignment(ref, reads[i], aln, true);
             } else {
-                const size_t candidates = std::min<size_t>(16, ties[i].size());
-                pending_bytes += sizeof(AmbigLongRecord) + retained_bytes(reads[i], aln) +
+                const size_t candidates = ties[i].size();
+                ties[i].shrink_to_fit();
+                pending_bytes += sizeof(AmbigLongRecord) + compact_read(reads[i], aln) +
                                  ties[i].capacity() * sizeof(CandidateHit) +
                                  candidates * (span_bytes + reads[i].seq.size());
                 ambig.push_back({std::move(reads[i]), std::move(aln), std::move(ties[i])});
-                if (pending_bytes >= pending_budget) flush();
+                if (ambig.size() >= pending_limit || pending_bytes >= pending_budget) flush();
             }
         }
     }

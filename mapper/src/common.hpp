@@ -48,8 +48,8 @@ inline MapConfig default_config(Tech tech) noexcept {
     if (tech == Tech::Illumina) {
         c.k = 17;
         c.w = 5;
-        c.max_occ = 200;
-        c.rescue_occ = 500;
+        c.max_occ = 250;
+        c.rescue_occ = 4096;
         c.match = 2;
         c.mismatch = 4;
         c.gap_open = 6;
@@ -536,16 +536,46 @@ void format_sam_record(const Reference& ref, const FastqRead& read, const Alignm
                        const Alignment* mate_aln, bool is_paired, bool is_first,
                        std::string& buf, std::string& scratch_rc);
 
+// Compact candidate locus representation for multi-read repeat resolution.
+struct CandidateHit {
+    int32_t cid = -1;
+    int32_t pos_0based = 0; // contig-local 0-based start (or diagonal for short reads)
+    int32_t score = 0;      // alignment or chain score
+    bool is_rev = false;
+    bool ungapped = false;
+};
+
+struct TiedPair {
+    CandidateHit r1;
+    CandidateHit r2;
+    int32_t pair_score = 0;
+    bool proper = false;
+};
+
 // -----------------------------------------------------------------------------
 // Part 2 API (implemented in align_short.cpp and align_long.cpp)
 // -----------------------------------------------------------------------------
 
 // Align a paired-end Illumina read pair (r1, r2) with joint insert-size scoring,
 // mate-anchored rescue, and calibrated paired/single MAPQ.
+// When `ties != nullptr` and the pair is ambiguous (out1.mapq < 20 || out2.mapq < 20),
+// fills `*ties` with up to 96 distinct near-tied candidate pairs (best placement first).
 void align_short_pair(const Reference& ref, const MinimizerIndex& idx,
                       const FastqRead& r1, const FastqRead& r2,
                       const InsertStats& isize, const MapConfig& cfg,
-                      Alignment& out1, Alignment& out2, ThreadScratch& scratch);
+                      Alignment& out1, Alignment& out2, ThreadScratch& scratch,
+                      std::vector<TiedPair>* ties = nullptr);
+
+// Align one short read at a specific candidate locus (for repeat-resolution scoring).
+void align_short_locus(const Reference& ref, const FastqRead& read,
+                       const CandidateHit& hit, const MapConfig& cfg,
+                       Alignment& out, ThreadScratch& scratch);
+
+// Emit final CIGAR/NM/proper_pair/MAPQ for a short read pair resolved to `chosen`.
+void emit_short_pair_at(const Reference& ref, const FastqRead& r1, const FastqRead& r2,
+                        const TiedPair& chosen, const InsertStats& isize, const MapConfig& cfg,
+                        uint8_t resolved_mapq1, uint8_t resolved_mapq2,
+                        Alignment& out1, Alignment& out2, ThreadScratch& scratch);
 
 // Align a single short read (used for initial insert-size estimation or single-end fallback).
 void align_short_single(const Reference& ref, const MinimizerIndex& idx,
@@ -554,8 +584,61 @@ void align_short_single(const Reference& ref, const MinimizerIndex& idx,
 
 // Align a long read (HiFi or ONT) via sparse DP collinear chaining, anchor-guided
 // banded affine-gap alignment, Z-drop tail extension, and secondary-chain MAPQ calibration.
+// When `ties != nullptr` and out.mapq < 20, fills `*ties` with up to 32 near-tied chain loci.
 void align_long_read(const Reference& ref, const MinimizerIndex& idx,
                      const FastqRead& read, const MapConfig& cfg,
-                     Alignment& out, ThreadScratch& scratch);
+                     Alignment& out, ThreadScratch& scratch,
+                     std::vector<CandidateHit>* ties = nullptr);
+
+// Emit final alignment for a long read resolved to a specific chain locus `chosen`.
+void emit_long_read_at(const Reference& ref, const MinimizerIndex& idx,
+                       const FastqRead& read, const CandidateHit& chosen,
+                       const MapConfig& cfg, uint8_t resolved_mapq,
+                       Alignment& out, ThreadScratch& scratch);
+
+// -----------------------------------------------------------------------------
+// Part 3 API: Multi-read donor-consensus wavefront repeat resolution (resolve.cpp)
+// -----------------------------------------------------------------------------
+
+struct AmbigPairRecord {
+    FastqRead r1;
+    FastqRead r2;
+    Alignment init1;
+    Alignment init2;
+    std::vector<TiedPair> ties;
+};
+
+struct AmbigLongRecord {
+    FastqRead read;
+    Alignment init;
+    std::vector<CandidateHit> ties;
+};
+
+class DonorEvidence {
+public:
+    explicit DonorEvidence(uint64_t ref_len);
+    ~DonorEvidence();
+    DonorEvidence(const DonorEvidence&) = delete;
+    DonorEvidence& operator=(const DonorEvidence&) = delete;
+
+    // Record base & indel observations from a confidently placed alignment (thread-safe).
+    // Coordinates in [excl_lo, excl_hi) are skipped to avoid double-counting overlapping mates.
+    void add_alignment(const Reference& ref, const FastqRead& read, const Alignment& aln,
+                       bool is_long = false, uint64_t excl_lo = 0, uint64_t excl_hi = 0);
+
+    // Run deterministic Jacobi-synchronous wavefront resolution over ambiguous short pairs.
+    void resolve_short_pairs(const Reference& ref, const InsertStats& isize,
+                             const MapConfig& cfg, std::vector<AmbigPairRecord>& ambig,
+                             int threads);
+
+    // Run deterministic Jacobi-synchronous wavefront resolution over ambiguous long reads.
+    void resolve_long_reads(const Reference& ref, const MinimizerIndex& idx,
+                            const MapConfig& cfg, std::vector<AmbigLongRecord>& ambig,
+                            int threads);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
 
 }  // namespace crestmap

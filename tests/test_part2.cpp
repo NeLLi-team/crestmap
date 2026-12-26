@@ -6,12 +6,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <tuple>
 
 namespace {
 using namespace crestmap;
 
 int g_checks = 0;
 int g_failures = 0;
+std::string g_only; // run only the sections whose name starts with this
 
 void check(bool ok, const std::string& what) {
     ++g_checks;
@@ -233,7 +235,8 @@ struct Env {
     MinimizerIndex idx;
     ThreadScratch scratch;
 
-    Env(Reference r, Tech tech) : ref(std::move(r)), cfg(default_config(tech)), idx(make_index(ref, cfg)) {}
+    Env(Reference r, const MapConfig& c) : ref(std::move(r)), cfg(c), idx(make_index(ref, cfg)) {}
+    Env(Reference r, Tech tech) : Env(std::move(r), default_config(tech)) {}
 };
 
 void align(Env& e, const PairSim& p, Alignment& a, Alignment& b) {
@@ -443,8 +446,8 @@ std::string add_snps(Rng& rng, std::string s, int at) {
 
 // Both mates lie inside the family, `off` bases into a copy: two placements are equally good,
 // and the search cannot see all copies.
-void check_family(const Family& f, int off, int isize, const std::string& label) {
-    Env e(f.ref, Tech::Illumina);
+void check_family(const Family& f, int off, int isize, const MapConfig& cfg, const std::string& label) {
+    Env e(f.ref, cfg);
     const auto exact = [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); };
     for (const size_t copy : {size_t{0}, f.begs.size() - 1}) {
         for (const bool swap : {false, true}) {
@@ -467,19 +470,22 @@ void check_family(const Family& f, int off, int isize, const std::string& label)
 
 void test_short_truncated() {
     Rng rng(20);
+    MapConfig cfg = default_config(Tech::Illumina);
     // Cluster cap: the seeds left of the SNPs spend the hit budget, so all 130 copies tie on
     // coverage and two of them are never scored. The filler keeps the seeds over the SNPs common.
     const std::string unit = random_dna(rng, 900);
     check_family(make_family(rng, 130, unit, unit.substr(300, 50),
                              [&](const std::string& s) { return add_snps(rng, s, uniform(rng, 310, 335)); }),
-                 200, 420, "PE 130 copies");
-    // Index cap: positions beyond the first 501 copies are not in the index.
+                 200, 420, cfg, "PE 130 copies");
     const std::string many = random_dna(rng, 500);
-    check_family(make_family(rng, 700, many, "",
-                             [&](const std::string& s) {
-                                 return add_snps(rng, add_snps(rng, s, uniform(rng, 60, 190)), uniform(rng, 290, 420));
-                             }),
-                 50, 400, "PE 700 copies");
+    const auto two_snp_sites = [&](const std::string& s) {
+        return add_snps(rng, add_snps(rng, s, uniform(rng, 60, 190)), uniform(rng, 290, 420));
+    };
+    const Family family = make_family(rng, 700, many, "", two_snp_sites);
+    check_family(family, 50, 400, cfg, "PE 700 copies");
+    // Index cap: positions beyond the first 501 copies are not in the index.
+    cfg.rescue_occ = 500;
+    check_family(family, 50, 400, cfg, "PE 700 copies, 501 indexed");
 }
 
 // The clipped alignment covers less than half of the read, so it is redone end to end; the
@@ -564,6 +570,368 @@ void test_short_geometry(Env& e) {
     }
 }
 
+// ---------------------------------------------------------------- short-read ties
+
+bool same_record(const Alignment& a, const Alignment& b) {
+    return a.is_mapped == b.is_mapped && a.contig_id == b.contig_id && a.pos_0based == b.pos_0based &&
+           a.is_rev == b.is_rev && a.cigar == b.cigar && a.nm == b.nm && a.ref_len == b.ref_len && a.score == b.score;
+}
+bool same_hit(const CandidateHit& a, const CandidateHit& b) {
+    return a.cid == b.cid && a.pos_0based == b.pos_0based && a.score == b.score && a.is_rev == b.is_rev &&
+           a.ungapped == b.ungapped;
+}
+bool same_tie(const TiedPair& a, const TiedPair& b) {
+    return same_hit(a.r1, b.r1) && same_hit(a.r2, b.r2) && a.pair_score == b.pair_score && a.proper == b.proper;
+}
+// The hit is a placement of the read at `l`, give or take the indels of the test reads.
+bool hits(const CandidateHit& h, const Locus& l) {
+    return h.cid == l.cid && h.is_rev == l.is_rev && std::abs(h.pos_0based - l.beg) <= 8;
+}
+
+struct Copy {
+    int cid, beg;
+    bool is_rev;
+};
+
+// Where a locus inside `from` lies in the copy `to`.
+Locus project(const Locus& l, const Copy& from, const Copy& to, int length) {
+    const int beg = from.is_rev ? from.beg + length - l.end : l.beg - from.beg;
+    const int span = l.end - l.beg;
+    const bool rev = l.is_rev != (from.is_rev != to.is_rev);
+    const int start = to.is_rev ? to.beg + length - beg - span : to.beg + beg;
+    return {to.cid, start, start + span, rev};
+}
+std::vector<Locus> projections(const Locus& l, const std::vector<Copy>& copies, size_t from, int length) {
+    std::vector<Locus> out;
+    for (const Copy& c : copies) out.push_back(project(l, copies[from], c, length));
+    return out;
+}
+
+void plant(std::vector<std::string>& contigs, const std::vector<Copy>& copies, const std::string& unit) {
+    for (const Copy& c : copies) {
+        contigs[static_cast<size_t>(c.cid)].replace(static_cast<size_t>(c.beg), unit.size(), c.is_rev ? revcomp(unit) : unit);
+    }
+}
+
+constexpr size_t kMaxTies = 96; // limits every reported list keeps to
+constexpr int kTieSlack = 18;
+constexpr int kTieRepeat = 2000;
+const std::vector<Copy> kTieCopies{{0, 10000, false}, {0, 30000, true}, {1, 5000, false}, {1, 20000, false}, {2, 40000, true}};
+const std::vector<Copy> kTieOther{{0, 50000, false}, {1, 50000, true}, {2, 10000, false}};
+
+// Properties of every reported list; the first entry is the reported placement.
+void check_ties(const std::vector<TiedPair>& ties, const Alignment& a, const Alignment& b, const std::string& label) {
+    check(!ties.empty() && ties.size() <= kMaxTies, label + ": 1 to 96 ties, got " + std::to_string(ties.size()));
+    if (ties.empty()) return;
+    const auto placed = [](const CandidateHit& h, const Alignment& x) {
+        return !x.is_mapped || hits(h, {x.contig_id, x.pos_0based, 0, x.is_rev});
+    };
+    check(placed(ties[0].r1, a) && placed(ties[0].r2, b), label + ": first tie is the reported placement");
+    const auto key = [](const TiedPair& t) {
+        return std::tuple(-t.pair_score, t.r1.cid, t.r1.pos_0based, t.r1.is_rev, t.r2.cid, t.r2.pos_0based, t.r2.is_rev);
+    };
+    const auto near = [](const CandidateHit& x, const CandidateHit& y) {
+        return x.cid == y.cid && x.is_rev == y.is_rev && std::abs(x.pos_0based - y.pos_0based) <= 30;
+    };
+    bool sorted = true, distinct = true, close = true;
+    for (size_t i = 1; i < ties.size(); ++i) {
+        if (i > 1 && key(ties[i]) < key(ties[i - 1])) sorted = false;
+        if (ties[i].pair_score < ties[0].pair_score - kTieSlack) close = false;
+        for (size_t j = 0; j < i; ++j) distinct = distinct && !(near(ties[i].r1, ties[j].r1) && near(ties[i].r2, ties[j].r2));
+    }
+    check(sorted, label + ": sorted");
+    check(distinct, label + ": distinct loci");
+    check(close, label + ": within 18 points of the first");
+}
+
+void test_short_ties() {
+    Rng rng(24);
+    std::vector<std::string> contigs{random_dna(rng, 60000), random_dna(rng, 60000), random_dna(rng, 60000)};
+    const std::string unit = random_dna(rng, kTieRepeat);
+    plant(contigs, kTieCopies, unit);
+    plant(contigs, kTieOther, random_dna(rng, kTieRepeat));
+    // A diverged copy, 5 SNPs per read: too far behind to tie.
+    std::string diverged = unit;
+    for (size_t at = 10; at < diverged.size(); at += 30) diverged[at] = other_base(rng, diverged[at]);
+    plant(contigs, {{2, 25000, false}}, diverged);
+    Env e(make_reference(contigs), Tech::Illumina);
+    ThreadScratch other;
+    const InsertStats stats;
+    const auto exact = [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); };
+    const auto with_deletion = [&](const Locus& l) {
+        std::string s = slice(e.ref, l);
+        return make_sim(s.erase(static_cast<size_t>(uniform(rng, 50, 100)), 5), l, 5);
+    };
+    for (int i = 0; i < kReps; ++i) {
+        const size_t from = static_cast<size_t>(i) % kTieCopies.size();
+        const bool gapped = i % 3 == 0;
+        const int len = gapped ? kReadLen + 5 : kReadLen;
+        const int isize = uniform(rng, 340, 460);
+        const int beg = kTieCopies[from].beg + uniform(rng, 0, kTieRepeat - isize);
+        const PairSim p = gapped ? make_pair(kTieCopies[from].cid, beg, isize, len, len, i & 1, with_deletion)
+                                 : make_pair(kTieCopies[from].cid, beg, isize, len, len, i & 1, exact);
+        const std::string label = gapped ? "PE ties, 5 bp deletion" : "PE ties";
+        std::vector<TiedPair> ties(3), again; // stale entries must go
+        Alignment a, b, a2, b2;
+        align(e, p, a2, b2);
+        align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, stats, e.cfg, a, b, e.scratch, &ties);
+        check(a.is_mapped && b.is_mapped && same_record(a, a2) && same_record(b, b2) && a.mapq == a2.mapq && b.mapq == b2.mapq,
+              label + ": asking for ties leaves the records alone");
+        check_ties(ties, a, b, label);
+        const std::vector<Locus> l1 = projections(p.r1.truth, kTieCopies, from, kTieRepeat);
+        const std::vector<Locus> l2 = projections(p.r2.truth, kTieCopies, from, kTieRepeat);
+        check(ties.size() == kTieCopies.size(), label + ": one tie per copy, got " + std::to_string(ties.size()));
+        for (size_t c = 0; c < l1.size(); ++c) {
+            const auto it = std::find_if(ties.begin(), ties.end(), [&](const TiedPair& t) {
+                return hits(t.r1, l1[c]) && hits(t.r2, l2[c]);
+            });
+            check(it != ties.end() && it->proper, label + ": copy " + std::to_string(c) + " listed as proper");
+            if (it == ties.end()) continue;
+            // Every tie can be emitted, and the first one reproduces the original records.
+            Alignment x, y;
+            emit_short_pair_at(e.ref, p.r1.read, p.r2.read, *it, stats, e.cfg, 37, 41, x, y, e.scratch);
+            check(x.is_mapped && y.is_mapped && x.proper_pair && y.proper_pair && x.mapq == 37 && y.mapq == 41,
+                  label + ": emitted as a proper pair with the resolved MAPQ");
+            if (!x.is_mapped || !y.is_mapped) continue;
+            check_record(e.ref, p.r1.read, x, {l1[c]}, label + " emitted");
+            check_record(e.ref, p.r2.read, y, {l2[c]}, label + " emitted");
+            check(x.nm == p.r1.edits && y.nm == p.r2.edits, label + " emitted: NM");
+            if (it == ties.begin()) check(same_record(x, a) && same_record(y, b), label + ": first tie reproduces the records");
+        }
+        align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, stats, e.cfg, a2, b2, other, &again);
+        check(std::equal(ties.begin(), ties.end(), again.begin(), again.end(), same_tie), label + ": deterministic");
+    }
+
+    for (int i = 0; i < 20; ++i) {
+        const int off = uniform(rng, 0, kTieRepeat - kReadLen);
+        const Sim in_repeat = exact({0, kTieCopies[0].beg + off, kTieCopies[0].beg + off + kReadLen, false});
+        const Sim in_other = exact({1, kTieOther[1].beg + off, kTieOther[1].beg + off + kReadLen, false});
+        const Sim unique = exact({2, 55000 + off, 55000 + off + kReadLen, true});
+        const FastqRead junk = make_read(random_dna(rng, kReadLen));
+        Alignment a, b;
+        std::vector<TiedPair> ties;
+        const auto distinct = [&](bool first) {
+            std::vector<std::pair<int, int>> loci;
+            for (const TiedPair& t : ties) loci.push_back(first ? std::pair{t.r1.cid, t.r1.pos_0based} : std::pair{t.r2.cid, t.r2.pos_0based});
+            std::sort(loci.begin(), loci.end());
+            return static_cast<size_t>(std::unique(loci.begin(), loci.end()) - loci.begin());
+        };
+        const auto run = [&](const FastqRead& r1, const FastqRead& r2, size_t n1, size_t n2, const std::string& label) {
+            align_short_pair(e.ref, e.idx, r1, r2, stats, e.cfg, a, b, e.scratch, &ties);
+            check_ties(ties, a, b, label);
+            check(ties.size() == n1 * n2 && distinct(true) == n1 && distinct(false) == n2, label + ": all combinations");
+            check(std::none_of(ties.begin(), ties.end(), [](const TiedPair& t) { return t.proper; }), label + ": not proper");
+        };
+        run(in_repeat.read, unique.read, 5, 1, "PE discordant ties, unique mate");
+        run(unique.read, in_repeat.read, 1, 5, "PE discordant ties, unique first mate");
+        run(in_repeat.read, in_other.read, 5, 3, "PE discordant ties, two repeats");
+        run(in_repeat.read, junk, 5, 1, "PE ties, unmappable mate");
+        check(ties[0].r2.cid == -1, "PE ties, unmappable mate: empty hit");
+        emit_short_pair_at(e.ref, in_repeat.read, junk, ties.back(), stats, e.cfg, 30, 30, a, b, e.scratch);
+        check(a.is_mapped && a.mapq == 30 && !b.is_mapped && b.mapq == 0 && !a.proper_pair && !b.proper_pair,
+              "PE ties, unmappable mate: only the mapped mate is emitted");
+        // Unambiguous pairs report nothing.
+        const PairSim p = make_pair(1, 40000 + off, 400, kReadLen, kReadLen, i & 1, exact);
+        align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, stats, e.cfg, a, b, e.scratch, &ties);
+        check(a.mapq >= 30 && b.mapq >= 30 && ties.empty(), "PE unique pair: no ties");
+    }
+}
+
+// Only two of 700 copies match the pair exactly. The seeds are all above the normal occurrence
+// cap, and more copies tie on a few seeds than the normal budgets let through.
+void test_short_high_copy() {
+    Rng rng(25);
+    const std::string unit = random_dna(rng, 500);
+    const Family f = make_family(rng, 700, unit, "", [&](const std::string& s) {
+        return add_snps(rng, add_snps(rng, s, uniform(rng, 60, 190)), uniform(rng, 310, 440));
+    });
+    Env e(f.ref, Tech::Illumina);
+    for (int i = 0; i < 40; ++i) {
+        const int off = uniform(rng, 45, 55);
+        const PairSim p = make_pair(0, (i & 1 ? f.begs.front() : f.begs.back()) + off, 400, kReadLen, kReadLen, i & 2,
+                                    [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); });
+        Alignment a, b;
+        std::vector<TiedPair> ties;
+        align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, InsertStats{}, e.cfg, a, b, e.scratch, &ties);
+        check(a.is_mapped && b.is_mapped && a.nm == 0 && b.nm == 0, "PE high copy: an exact copy is found");
+        check_ties(ties, a, b, "PE high copy");
+        for (const int copy : {f.begs.front(), f.begs.back()}) {
+            check(std::any_of(ties.begin(), ties.end(), [&](const TiedPair& t) {
+                      const CandidateHit& fwd = t.r1.is_rev ? t.r2 : t.r1;
+                      return fwd.pos_0based == copy + off && t.pair_score == 4 * kReadLen;
+                  }), "PE high copy: both exact copies tie");
+        }
+    }
+}
+
+// Copies of one unit on chr1, 300 bp apart; `vary(unit, copy)` makes each copy.
+template <class Vary>
+Family spaced_copies(Rng& rng, int copies, int length, const Vary& vary) {
+    const std::string unit = random_dna(rng, length);
+    std::string s = random_dna(rng, 1000);
+    Family f{{}, {}, length};
+    for (int i = 0; i < copies; ++i) {
+        f.begs.push_back(static_cast<int>(s.size()));
+        s += vary(unit, i) + random_dna(rng, 300);
+    }
+    f.ref = make_reference({s + random_dna(rng, 1000)});
+    return f;
+}
+
+std::string with_snps(std::string s, std::initializer_list<int> at) {
+    for (const int p : at) s[static_cast<size_t>(p)] = s[static_cast<size_t>(p)] == 'A' ? 'C' : 'A';
+    return s;
+}
+
+bool lists_copy(const std::vector<TiedPair>& ties, int fwd_beg) {
+    return std::any_of(ties.begin(), ties.end(), [&](const TiedPair& t) {
+        return t.proper && std::abs((t.r1.is_rev ? t.r2 : t.r1).pos_0based - fwd_beg) <= 8;
+    });
+}
+
+// Two copies match a pair exactly, one is 18 points behind (3 SNPs) and one 24 (4 SNPs).
+void test_short_tie_slack() {
+    Rng rng(27);
+    const Family f = spaced_copies(rng, 4, 500, [](const std::string& unit, int i) {
+        return i == 2 ? with_snps(unit, {60, 120, 350}) : i == 3 ? with_snps(unit, {60, 120, 350, 410}) : unit;
+    });
+    Env e(f.ref, Tech::Illumina);
+    const PairSim p = make_pair(0, f.begs[0] + 20, 440, kReadLen, kReadLen, false,
+                                [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); });
+    Alignment a, b;
+    std::vector<TiedPair> ties;
+    align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, InsertStats{}, e.cfg, a, b, e.scratch, &ties);
+    check_ties(ties, a, b, "PE tie slack");
+    check(lists_copy(ties, f.begs[2] + 20) && ties.back().pair_score == ties[0].pair_score - 18, "PE tie slack: 18 points behind is listed");
+    check(ties.size() == 3, "PE tie slack: 24 points behind is not, got " + std::to_string(ties.size()));
+}
+
+void test_short_many_ties() {
+    Rng rng(28);
+    const Family f = spaced_copies(rng, 120, 500, [](const std::string& unit, int) { return unit; });
+    Env e(f.ref, Tech::Illumina);
+    const PairSim p = make_pair(0, f.begs[0] + 20, 440, kReadLen, kReadLen, true,
+                                [&](const Locus& l) { return make_sim(slice(e.ref, l), l, 0); });
+    Alignment a, b;
+    std::vector<TiedPair> ties;
+    align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, InsertStats{}, e.cfg, a, b, e.scratch, &ties);
+    check_ties(ties, a, b, "PE 120 identical copies");
+    check(ties.size() == kMaxTies && std::all_of(ties.begin(), ties.end(), [](const TiedPair& t) { return t.proper; }),
+          "PE 120 identical copies: 96 proper ties, got " + std::to_string(ties.size()));
+}
+
+// All copies look alike until the gapped alignment reaches the SNP before the deletion, so the
+// true copy, the last of 180, must not fall to the DP budget. The occurrence cap makes the read
+// repetitive.
+void test_short_gapped_high_copy() {
+    Rng rng(29);
+    constexpr int kCopies = 180;
+    const Family f = spaced_copies(rng, kCopies, 500, [](const std::string& unit, int i) {
+        return i == kCopies - 1 ? unit : with_snps(unit, {50});
+    });
+    MapConfig cfg = default_config(Tech::Illumina);
+    cfg.max_occ = 100;
+    Env e(f.ref, cfg);
+    for (int off = 20; off < 30; ++off) {
+        const PairSim p = make_pair(0, f.begs.back() + off, 440, kReadLen, kReadLen, off & 1, [&](const Locus& l) {
+            std::string s = slice(e.ref, l);
+            if (!l.is_rev) s.erase(65, 5);
+            return make_sim(s, l, l.is_rev ? 0 : 5);
+        });
+        Alignment a, b;
+        std::vector<TiedPair> ties;
+        align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, InsertStats{}, e.cfg, a, b, e.scratch, &ties);
+        check(a.is_mapped && b.is_mapped, "PE gapped, 180 copies: mapped");
+        if (!a.is_mapped || !b.is_mapped) continue;
+        check_record(e.ref, p.r1.read, a, {p.r1.truth}, "PE gapped, 180 copies");
+        check_record(e.ref, p.r2.read, b, {p.r2.truth}, "PE gapped, 180 copies");
+        check_ties(ties, a, b, "PE gapped, 180 copies");
+        check(ties.size() >= 2 && lists_copy(ties, f.begs.back() + off), "PE gapped, 180 copies: true copy listed");
+    }
+}
+
+// The forward mate fits every copy and the reverse one has no seed, so only rescue tells the
+// copies apart. The true copy is the best one; `decoy` comes second.
+void check_rescue_copies(int copies, int true_copy, int decoy, bool reachable, const std::string& label) {
+    Rng rng(30);
+    const Family f = spaced_copies(rng, copies, 500, [&](const std::string& unit, int i) {
+        return i == true_copy ? unit : i == decoy ? with_snps(unit, {330}) : with_snps(unit, {330, 372, 400, 428});
+    });
+    Env e(f.ref, Tech::Illumina);
+    for (const bool swap : {false, true}) {
+        const PairSim p = make_pair(0, f.begs[static_cast<size_t>(true_copy)] + 20, 440, kReadLen, kReadLen, swap, [&](const Locus& l) {
+            std::string s = slice(e.ref, l);
+            for (size_t at = 13; l.is_rev && at < s.size() - 5; at += 14) s[at] = other_base(rng, s[at]);
+            return make_sim(s, l, 0);
+        });
+        Alignment a, b;
+        std::vector<TiedPair> ties;
+        align_short_single(e.ref, e.idx, (swap ? p.r1 : p.r2).read, e.cfg, a, e.scratch);
+        check(!a.is_mapped, label + ": mate has no seed of its own");
+        align_short_pair(e.ref, e.idx, p.r1.read, p.r2.read, InsertStats{}, e.cfg, a, b, e.scratch, &ties);
+        check(a.is_mapped && b.is_mapped, label + ": mapped");
+        if (!a.is_mapped || !b.is_mapped) continue;
+        if (reachable) {
+            check_record(e.ref, p.r1.read, a, {p.r1.truth}, label);
+            check_record(e.ref, p.r2.read, b, {p.r2.truth}, label);
+        } else {
+            check(a.mapq < 20 && b.mapq < 20, label + ": MAPQ " + std::to_string(a.mapq) + "/" + std::to_string(b.mapq));
+        }
+    }
+}
+
+void test_short_rescue_copies() {
+    check_rescue_copies(20, 15, 3, true, "PE rescue, 20 copies");
+    // More copies than rescue visits: the best visited one must not look unique.
+    check_rescue_copies(60, 50, 3, false, "PE rescue, 60 copies");
+}
+
+// Base-level alignment at a given locus, without any search.
+void test_short_locus(Env& e) {
+    Rng rng(26);
+    const InsertStats stats;
+    for (int i = 0; i < kReps; ++i) {
+        for (const int gap : {0, 5, -5}) { // deleted bases; negative for an insertion
+            const int len = kReadLen + gap;
+            const PairSim p = make_pair(kUniqueContig, uniform(rng, 0, 590000), 400, len, len, i & 1, [&](const Locus& l) {
+                std::string s = slice(e.ref, l);
+                const size_t at = static_cast<size_t>(uniform(rng, 50, 90));
+                if (gap > 0) s.erase(at, 5);
+                if (gap < 0) s.insert(at, random_dna(rng, 5));
+                return make_sim(s, l, std::abs(gap));
+            });
+            const std::string label = "PE locus, gap " + std::to_string(gap);
+            const auto hit = [&](const Sim& s) { return CandidateHit{s.truth.cid, s.truth.beg, 0, s.truth.is_rev, gap == 0}; };
+            Alignment a, b, x, y;
+            align(e, p, a, b);
+            const TiedPair chosen{hit(p.r1), hit(p.r2), 0, true};
+            align_short_locus(e.ref, p.r1.read, chosen.r1, e.cfg, x, e.scratch);
+            check(same_record(x, a) && !x.proper_pair, label + ": same record as the full search");
+            emit_short_pair_at(e.ref, p.r1.read, p.r2.read, chosen, stats, e.cfg, 25, 55, x, y, e.scratch);
+            check(same_record(x, a) && same_record(y, b), label + ": same pair as the full search");
+            check(x.proper_pair && y.proper_pair && x.mapq == 25 && y.mapq == 55, label + ": proper pair and MAPQ");
+            if (x.is_mapped) check_record(e.ref, p.r1.read, x, {p.r1.truth}, label);
+            if (y.is_mapped) check_record(e.ref, p.r2.read, y, {p.r2.truth}, label);
+            check(x.nm <= std::abs(gap) && y.nm <= std::abs(gap), label + ": NM");
+
+            TiedPair changed = chosen;
+            changed.proper = false;
+            emit_short_pair_at(e.ref, p.r1.read, p.r2.read, changed, stats, e.cfg, 25, 55, x, y, e.scratch);
+            check(x.is_mapped && y.is_mapped && !x.proper_pair && !y.proper_pair, label + ": not proper when not chosen so");
+            // Outside the contig, across its end, or no locus: unmapped, whatever the hit claims.
+            for (const CandidateHit& bad : {CandidateHit{}, CandidateHit{kUniqueContig, 700000, 300, false, true},
+                                            CandidateHit{kUniqueContig, -500, 300, false, gap == 0},
+                                            CandidateHit{kUniqueContig, 600000 - 10, 300, false, true}}) {
+                changed.r1 = bad;
+                changed.proper = true;
+                emit_short_pair_at(e.ref, p.r1.read, p.r2.read, changed, stats, e.cfg, 25, 55, x, y, e.scratch);
+                check(!x.is_mapped && x.mapq == 0 && !x.proper_pair && y.is_mapped && y.mapq == 55 && !y.proper_pair,
+                      label + ": bad locus is unmapped");
+            }
+        }
+    }
+}
+
 void test_degenerate(Env& e, bool is_long) {
     Rng rng(4);
     const std::string label = is_long ? "long" : "short";
@@ -572,10 +940,16 @@ void test_degenerate(Env& e, bool is_long) {
                                  std::string(static_cast<size_t>(n), 'A'), random_dna(rng, n)}) {
         Alignment a, b;
         a.is_mapped = true; // stale output must be cleared
+        std::vector<CandidateHit> long_ties(1);
+        std::vector<TiedPair> pair_ties(1);
         if (is_long) {
-            a = align_long(e, make_read(s));
+            align_long_read(e.ref, e.idx, make_read(s), e.cfg, a, e.scratch, &long_ties);
+            check(long_ties.empty(), "long unmappable read: no ties");
+            b.is_mapped = true;
+            emit_long_read_at(e.ref, e.idx, make_read(s), {0, 1000, 0, false, false}, e.cfg, 60, b, e.scratch);
         } else {
-            align_short_pair(e.ref, e.idx, make_read(s), make_read(s), InsertStats{}, e.cfg, a, b, e.scratch);
+            align_short_pair(e.ref, e.idx, make_read(s), make_read(s), InsertStats{}, e.cfg, a, b, e.scratch, &pair_ties);
+            check(pair_ties.empty(), "short unmappable pair: no ties");
         }
         check(!a.is_mapped && !b.is_mapped, label + " unmappable read of " + std::to_string(s.size()) + " bp");
     }
@@ -857,8 +1231,88 @@ void test_long_seed_poor(Env& e, const std::string& tech) {
     }
 }
 
+// Three copies of a 20 kb repeat, the last one reverse-complemented.
+void test_long_ties(Tech tech, const std::string& name, double snp, double indel) {
+    Rng rng(33);
+    constexpr int kRepeat = 20000;
+    const std::vector<Copy> copies{{0, 30000, false}, {0, 90000, false}, {1, 40000, true}};
+    std::vector<std::string> contigs{random_dna(rng, 150000), random_dna(rng, 100000)};
+    plant(contigs, copies, random_dna(rng, kRepeat));
+    Env e(make_reference(contigs), tech);
+    const std::string label = name + " ties";
+    for (int i = 0; i < 30; ++i) {
+        const size_t from = static_cast<size_t>(i) % copies.size();
+        const int beg = copies[from].beg + uniform(rng, 0, kRepeat - kLongLen);
+        const Sim s = mutate(e.ref, e.cfg, {copies[from].cid, beg, beg + kLongLen, (i & 1) != 0}, snp, indel, rng);
+        const std::vector<Locus> loci = projections(s.truth, copies, from, kRepeat);
+        std::vector<CandidateHit> ties(5), again;
+        Alignment a, other;
+        align_long_read(e.ref, e.idx, s.read, e.cfg, a, e.scratch, &ties);
+        align_long_read(e.ref, e.idx, s.read, e.cfg, other, e.scratch, &again);
+        check(same_record(a, align_long(e, s.read)), label + ": asking for ties leaves the record alone");
+        check(std::equal(ties.begin(), ties.end(), again.begin(), again.end(), same_hit), label + ": deterministic");
+        check(a.is_mapped && a.mapq < 20 && ties.size() == 3, label + ": one per copy, got " + std::to_string(ties.size()));
+        if (ties.size() != 3) continue;
+        std::array<int, 3> seen{};
+        for (size_t t = 0; t < ties.size(); ++t) {
+            emit_long_read_at(e.ref, e.idx, s.read, ties[t], e.cfg, 42, other, e.scratch);
+            check(other.is_mapped && other.mapq == 42, label + ": emitted with the resolved MAPQ");
+            if (!other.is_mapped) continue;
+            if (t == 0) check(same_record(other, a), label + ": first tie reproduces the record");
+            check(ties[t].score * 100 >= ties[0].score * 85, label + ": near-tied chain score");
+            for (size_t c = 0; c < loci.size(); ++c) {
+                if (iou(other, loci[c]) < 0.9) continue;
+                ++seen[c];
+                check_record(e.ref, s.read, other, {loci[c]}, label + " emitted");
+                check(other.nm <= s.edits * 1.05 + 3, label + " emitted: NM");
+                check(ties[t].cid == loci[c].cid && ties[t].is_rev == loci[c].is_rev &&
+                          std::abs(ties[t].pos_0based - loci[c].beg) <= 300, label + ": emitted at its own locus");
+            }
+        }
+        check(seen == std::array{1, 1, 1}, label + ": every copy emitted once");
+        // The locus alone decides, not the chain score in the hit.
+        emit_long_read_at(e.ref, e.idx, s.read, {loci[2].cid, loci[2].beg, 0, loci[2].is_rev, false}, e.cfg, 7, other, e.scratch);
+        check(other.is_mapped && other.mapq == 7, label + ": third copy from its start position");
+        if (other.is_mapped) check_record(e.ref, s.read, other, {loci[2]}, label + ", third copy");
+        for (const CandidateHit& bad : {CandidateHit{}, CandidateHit{0, 5000000, 1, false, false}, CandidateHit{0, 60000, 1, false, false}}) {
+            emit_long_read_at(e.ref, e.idx, s.read, bad, e.cfg, 42, other, e.scratch);
+            check(!other.is_mapped && other.mapq == 0, label + ": nothing to emit at a foreign locus");
+        }
+        const int unique = uniform(rng, 60000, 70000);
+        align_long_read(e.ref, e.idx, mutate(e.ref, e.cfg, {1, unique, unique + kLongLen, false}, snp, indel, rng).read,
+                        e.cfg, a, e.scratch, &ties);
+        check(a.mapq >= 40 && ties.empty(), label + ": none for a unique read");
+    }
+}
+
+// Copies one unit apart share the search window; each tie must still be emitted at its own start.
+void test_long_tandem_ties(Tech tech, const std::string& name, double snp, double indel) {
+    Rng rng(34);
+    constexpr int kUnit = 3000, kUnits = 10, kBeg = 30000;
+    std::string s = random_dna(rng, 100000);
+    const std::string unit = random_dna(rng, kUnit);
+    for (int i = 0; i < kUnits; ++i) s.replace(static_cast<size_t>(kBeg + i * kUnit), kUnit, unit);
+    Env e(make_reference({s}), tech);
+    const std::string label = name + " tandem ties";
+    for (int i = 0; i < 20; ++i) {
+        const int beg = kBeg + uniform(rng, 0, kUnits * kUnit - kLongLen);
+        const Sim sim = mutate(e.ref, e.cfg, {0, beg, beg + kLongLen, (i & 1) != 0}, snp, indel, rng);
+        Alignment a, x;
+        std::vector<CandidateHit> ties;
+        align_long_read(e.ref, e.idx, sim.read, e.cfg, a, e.scratch, &ties);
+        check(a.is_mapped && a.mapq < 20 && ties.size() >= 2, label + ": found, got " + std::to_string(ties.size()));
+        for (const CandidateHit& t : ties) {
+            emit_long_read_at(e.ref, e.idx, sim.read, t, e.cfg, 20, x, e.scratch);
+            check(x.is_mapped && x.contig_id == t.cid && x.is_rev == t.is_rev && std::abs(x.pos_0based - t.pos_0based) <= 300,
+                  label + ": emitted at " + std::to_string(x.pos_0based) + " for " + std::to_string(t.pos_0based));
+            if (x.is_mapped) check_record(e.ref, sim.read, x, {{0, x.pos_0based, x.pos_0based + x.ref_len, x.is_rev}}, label);
+        }
+    }
+}
+
 template <class F>
 void section(const std::string& name, const F& run) {
+    if (!name.starts_with(g_only)) return;
     const int checks = g_checks, failures = g_failures;
     run();
     std::printf("%-28s %7d checks %4d failures\n", name.c_str(), g_checks - checks, g_failures - failures);
@@ -866,7 +1320,10 @@ void section(const std::string& name, const F& run) {
 
 }  // namespace
 
-int main() {
+// An optional argument ("short", "ONT", "HiFi unique", ...) selects sections, so that slow
+// sanitizer builds can run them in parallel.
+int main(int argc, char** argv) {
+    if (argc > 1) g_only = argv[1];
     const Reference ref = repeat_reference(), tandem = tandem_reference();
     {
         Env e(ref, Tech::Illumina);
@@ -875,6 +1332,13 @@ int main() {
         section("short divergent", [&] { test_short_divergent(e); });
         section("short repeats and rescue", [&] { test_short_repeats(e); });
         section("short truncated search", [&] { test_short_truncated(); });
+        section("short ties", [&] { test_short_ties(); });
+        section("short high copy", [&] { test_short_high_copy(); });
+        section("short tie slack", [&] { test_short_tie_slack(); });
+        section("short many ties", [&] { test_short_many_ties(); });
+        section("short gapped high copy", [&] { test_short_gapped_high_copy(); });
+        section("short rescue copies", [&] { test_short_rescue_copies(); });
+        section("short locus", [&] { test_short_locus(e); });
         section("short forced end to end", [&] {
             test_short_forced(e);
             test_short_forced_margin();
@@ -893,9 +1357,11 @@ int main() {
         section(t.name + " gaps", [&] { test_long_gaps(e, t.name); });
         section(t.name + " 70-unit array", [&] { test_long_array(t.tech, t.name, t.snp, t.indel); });
         section(t.name + " MAPQ", [&] { test_long_mapq(t.tech, t.name, t.snp, t.indel); });
+        section(t.name + " ties", [&] { test_long_ties(t.tech, t.name, t.snp, t.indel); });
+        section(t.name + " tandem ties", [&] { test_long_tandem_ties(t.tech, t.name, t.snp, t.indel); });
         section(t.name + " seed-poor interval", [&] { test_long_seed_poor(e, t.name); });
         section(t.name + " degenerate", [&] { test_degenerate(e, true); });
     }
     std::printf("total: %d checks, %d failures\n", g_checks, g_failures);
-    return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    return g_failures == 0 && g_checks > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

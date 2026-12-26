@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <mutex>
+#include <numeric>
 #include <type_traits>
 #include <utility>
 
@@ -68,7 +69,7 @@ struct Query {
 
     uint8_t base(size_t q, bool filter = true) const {
         const size_t i = reverse ? read.seq.size() - 1 - q : q;
-        if (filter && !is_long && !read.qual.empty() && read.qual[i] < '0') return 4;
+        if (filter && !is_long && !read.qual.empty() && read.qual[i] < '5') return 4;
         const uint8_t b = base_to_2bit(read.seq[i]);
         return reverse && b < 4 ? 3 - b : b;
     }
@@ -232,18 +233,73 @@ bool distinct(const TiedPair& a, const TiedPair& b) {
 int raw_score(const CandidateHit& hit) { return hit.score; }
 int raw_score(const TiedPair& pair) { return pair.pair_score; }
 
-uint8_t short_mapq(int margin, int second_donor) {
-    if (margin >= 28 && second_donor <= 0) return std::clamp(25 + margin / 2, 30, 48);
-    if (margin >= 14) return std::clamp(12 + margin / 2, 15, 25);
-    if (margin >= 9) return 15;
-    if (margin >= 2) return std::clamp(margin, 1, 10);
+constexpr int singleton_snp = 12;
+
+struct EvidenceScore {
+    int32_t pos = 0;
+    int32_t neg = 0;
+    int32_t uncertain = 0;
+    int32_t pos_hits = 0;
+    int32_t strong_pos_hits = 0;
+    int32_t cov_bases = 0;
+    int32_t hom_neg = 0;  // Portion of neg due to a missing homozygous SNP.
+    int32_t total() const noexcept { return pos + neg + uncertain; }
+
+    // Sparse coverage can miss the second allele. Charge every miss to the
+    // margin and MAPQ, but only count the excess over one SNP as a conflict.
+    void sparse_miss(int penalty) {
+        uncertain -= penalty;
+        if (uncertain < -singleton_snp) {
+            neg += uncertain + singleton_snp;
+            uncertain = -singleton_snp;
+        }
+    }
+};
+
+constexpr int final_pass = 5;
+
+int short_tier(const EvidenceScore& best, const EvidenceScore& second, const std::vector<TiedPair>& ties,
+               int64_t margin, int64_t donor_diff) {
+    const size_t count = ties.size();
+    if (second.pos == 0) {
+        if (best.pos_hits >= 2 && best.neg == 0 && best.pos >= 18 &&
+            margin >= 16 && donor_diff >= 14) return 0;
+        if (best.pos_hits >= 3 && best.neg >= -2 && best.pos >= 24 &&
+            margin >= 18 && donor_diff >= 16) return 1;
+        if (count <= 4 && best.pos_hits >= 1 && best.neg == 0 && best.pos >= 9 &&
+            margin >= 9 && donor_diff >= 9) return 2;
+        // A lone SNP cannot distinguish many equally scoring copies. Require
+        // some alignment discrimination and repeated support in large families.
+        if (count > 4 && best.pos_hits >= 1 && best.cov_bases >= 40 && best.neg == 0 &&
+            margin >= 10 && donor_diff >= 10 && margin >= donor_diff &&
+            (count <= 16 || best.strong_pos_hits >= 1) &&
+            (best.pos_hits >= 2 || ties.front().pair_score > ties.back().pair_score)) return 3;
+    }
+    if (best.neg == 0 && best.cov_bases >= 50 && second.hom_neg <= -8 &&
+        margin >= 8 && donor_diff >= 8) return 4;
+    return final_pass;
+}
+
+uint8_t short_mapq(int margin, const EvidenceScore& best, const EvidenceScore& second, int count) {
+    const bool clean = best.neg == 0 && best.uncertain == 0;
+    // Single observations can be correlated through one earlier placement.
+    if (count <= 4 && best.strong_pos_hits >= 2 && best.pos_hits >= 3 && clean &&
+        margin >= 34 && second.pos == 0)
+        return static_cast<uint8_t>(std::clamp(26 + margin / 3, 30, 50));
+    if (best.pos_hits >= 2 && clean && margin >= 20 && second.total() <= 0)
+        return static_cast<uint8_t>(std::clamp(18 + margin / 3, 20, 29));
+    if (best.pos_hits >= 1 && margin >= 9)
+        return static_cast<uint8_t>(std::clamp(10 + margin / 2, 12, 24));
+    if (margin >= 4) return static_cast<uint8_t>(std::clamp(margin, 2, 10));
     return 0;
 }
 
-uint8_t long_mapq(int margin, int second_donor) {
-    if (margin >= 40 && second_donor <= 0) return std::clamp(25 + margin / 4, 30, 50);
-    if (margin >= 20) return std::clamp(15 + margin / 4, 15, 25);
-    if (margin >= 8) return std::clamp(margin / 2, 3, 12);
+uint8_t long_mapq(int margin, int pos_hits, int best_neg, int second_donor) {
+    if (pos_hits >= 4 && best_neg == 0 && margin >= 45 && second_donor <= 0)
+        return static_cast<uint8_t>(std::clamp(26 + margin / 4, 30, 50));
+    if (pos_hits >= 2 && margin >= 20)
+        return static_cast<uint8_t>(std::clamp(15 + margin / 4, 15, 25));
+    if (margin >= 8) return static_cast<uint8_t>(std::clamp(margin / 2, 3, 12));
     return 0;
 }
 
@@ -261,50 +317,102 @@ struct DonorEvidence::Impl {
         if (lane(packed, b) != 255) packed += 1u << (8 * b);
     }
 
-    void add_profile(const Reference& ref, const Profiles& profiles, size_t j) {
+    void add_profile(const Reference& ref, const Profiles& profiles, size_t j,
+                     uint64_t excl_lo = 0, uint64_t excl_hi = 0) {
         profiles.visit(j,
             [&](uint64_t pos, uint64_t end) {
-                for (; pos < end; ++pos) increment(pos, base_to_2bit(ref.concat[pos]));
-            },
-            [&](uint64_t pos, uint8_t b) { increment(pos, b); },
-            [&](uint64_t key) { indels.increment(key); });
-    }
-
-    template<bool is_long>
-    int score(const Reference& ref, const Profiles& profiles, size_t j) const {
-        int total = 0;
-        profiles.visit(j,
-            [&](uint64_t pos, uint64_t end) {
-                // Only contradictions matter. Coverage alone must never win a tie.
                 for (; pos < end; ++pos) {
-                    const uint32_t packed = base_counts[pos];
-                    if (!packed || lane(packed, base_to_2bit(ref.concat[pos]))) continue;
-                    if (depth(packed) >= (is_long ? 6 : 4) && max_count(packed) >= (is_long ? 5 : 4))
-                        total -= is_long ? 6 : 8;
+                    if (pos < excl_lo || pos >= excl_hi) increment(pos, base_to_2bit(ref.concat[pos]));
                 }
             },
             [&](uint64_t pos, uint8_t b) {
+                if (pos < excl_lo || pos >= excl_hi) increment(pos, b);
+            },
+            [&](uint64_t key) {
+                const uint64_t pos = key >> 20;
+                if (pos < excl_lo || pos >= excl_hi) indels.increment(key);
+            });
+    }
+
+    template<bool is_long>
+    void score(const Reference& ref, const Profiles& profiles, size_t j, EvidenceScore& ev,
+               uint64_t excl_lo = 0, uint64_t excl_hi = 0) const {
+        profiles.visit(j,
+            [&](uint64_t pos, uint64_t end) {
+                // Reference coverage alone cannot distinguish copies.
+                for (; pos < end; ++pos) {
+                    if (pos >= excl_lo && pos < excl_hi) continue;
+                    const uint32_t packed = base_counts[pos];
+                    if (!packed) continue;
+                    ++ev.cov_bases;
+                    if (lane(packed, base_to_2bit(ref.concat[pos]))) continue;
+                    const int d = depth(packed);
+                    const int m = max_count(packed);
+                    if constexpr (is_long) {
+                        if (d >= 6 && m >= 5 && m * 4 >= d) ev.neg -= 6;
+                    } else {
+                        if (m >= 4 && m * 4 >= d) {
+                            if (m >= 6) ev.hom_neg -= 8;
+                            ev.neg -= 8;
+                        } else if (m >= 2 && m * 4 >= d) ev.sparse_miss(6);
+                    }
+                }
+            },
+            [&](uint64_t pos, uint8_t b) {
+                if (pos >= excl_lo && pos < excl_hi) return;
                 const uint32_t packed = base_counts[pos];
+                if (!packed) return;
+                ++ev.cov_bases;
+                const int d = depth(packed);
                 const int alt = lane(packed, b);
-                if (alt >= 2) total += is_long ? 10 : 14;
-                else if (alt == 1) total += is_long ? 3 : 9;
-                else if (!is_long && packed) {
+                // At least 25% of the observations must support this allele.
+                const bool valid_alt = is_long
+                    ? (alt >= 2 && alt * 4 >= d)
+                    : (alt >= 1 && alt * 4 >= d);
+                if (valid_alt) {
+                    // Several common alleles suggest collapsed copies at this site.
+                    if (d >= 6) {
+                        int common = 0;
+                        for (uint8_t b2 = 0; b2 < 4; ++b2) {
+                            const int n = lane(packed, b2);
+                            common += n >= 2 && n * 4 >= d;
+                        }
+                        if (common >= 3) return;
+                    }
+                    if (alt >= 2) ev.pos += is_long ? 10 : 18;
+                    else ev.pos += singleton_snp;
+                    ++ev.pos_hits;
+                    if (alt >= 2) ++ev.strong_pos_hits;
+                } else if (!is_long) {
                     const uint8_t r = base_to_2bit(ref.concat[pos]);
                     const uint32_t others = r < 4 ? packed & ~(255u << (8 * r)) : packed;
-                    if (max_count(others) >= 2) total -= 8;
-                    else if (depth(packed) >= 8) total -= 6;
-                    else if (depth(packed) >= 5) total -= 3;
+                    const int omax = max_count(others);
+                    if (omax >= 6 && omax * 4 >= d) ev.neg -= 10;
+                    else if (alt == 0 && d >= 8) ev.neg -= 8;
+                    else if (alt == 0 && omax > 0) ev.sparse_miss(3);
+                    else if (alt == 0) ev.sparse_miss(d == 1 ? 1 : 4);
+                } else if (alt == 0 && d >= 6) {
+                    const uint8_t r = base_to_2bit(ref.concat[pos]);
+                    const uint32_t others = r < 4 ? packed & ~(255u << (8 * r)) : packed;
+                    if (max_count(others) >= 2 && max_count(others) * 4 >= d) ev.neg -= 6;
                 }
             },
             [&](uint64_t key) {
-                const int count = indels.lookup(key);
                 const uint64_t pos = key >> 20;
-                if (count >= 2) total += is_long ? 12 : 24;
-                else if (!is_long && count == 1) total += 18;
-                else if (!is_long && pos < base_counts.size() && depth(base_counts[pos]) >= 6)
-                    total -= 5;
+                if (pos >= excl_lo && pos < excl_hi) return;
+                const int count = indels.lookup(key);
+                const int d = pos < base_counts.size() ? depth(base_counts[pos]) : 0;
+                const bool valid_indel = is_long
+                    ? (count >= 2 && count * 5 >= d)
+                    : (count >= 1 && count * 5 >= d);
+                if (valid_indel) {
+                    ev.pos += count >= 2 ? (is_long ? 12 : 24) : 18;
+                    ev.pos_hits += 2;
+                    if (count >= 2) ev.strong_pos_hits += 2;
+                } else if (!is_long && count == 0 && d >= 6) {
+                    ev.neg -= 6;
+                }
             });
-        return total;
     }
 
     template<class Record>
@@ -312,77 +420,121 @@ struct DonorEvidence::Impl {
                    const std::vector<Profiles>& profiles, int threads, auto emit) {
         constexpr bool is_long = std::is_same_v<Record, AmbigLongRecord>;
         constexpr int mates = is_long ? 1 : 2;
-        constexpr int relaxed = is_long ? 4 : 16;
-        constexpr int rounds = is_long ? 6 : 24;
+        constexpr int max_rounds = 400;
         const size_t n = records.size();
-        std::vector<uint8_t> locked(n, 0);
-        std::vector<int32_t> chosen_idx(n, -1), chosen_margin(n), chosen_second_donor(n);
+        struct Choice {
+            int idx = -1;
+            int tier = final_pass;
+            uint8_t mapq = 0;
+        };
+        std::vector<Choice> choices(n);
+        std::vector<size_t> active(n);
+        std::iota(active.begin(), active.end(), 0);
+        // Reuse a decision until feedback touches one of its candidate spans.
+        // Include the right endpoint for insertions after the last base.
+        constexpr size_t block = 256;
+        std::vector<uint16_t> changed(base_counts.size() / block + 1);
 
-        // The last pass decides remaining ties without feeding them back.
-        for (int round = 0; round <= rounds; ++round) {
-            const bool final = round == rounds;
-            const bool strict = round < relaxed;
-            const int min_margin = is_long ? (strict ? 24 : final ? 8 : 14)
-                                           : (strict ? 9 : final ? 2 : 5);
-            const int min_donor = is_long ? (strict ? 16 : final ? 6 : 10)
-                                          : (strict ? 5 : final ? 2 : 3);
-            std::vector<int32_t> donor;
-            #pragma omp parallel for schedule(dynamic, 64) num_threads(threads) firstprivate(donor)
-            for (size_t i = 0; i < n; ++i) {
-                if (locked[i]) continue;
+        // Score each snapshot once. The minimum tier skips empty rounds and
+        // gives the strictest available evidence priority after every write.
+        for (int round = 0; !active.empty(); ++round) {
+            int tier = final_pass;
+            std::vector<EvidenceScore> evs;
+            #pragma omp parallel for schedule(dynamic, 64) num_threads(threads) firstprivate(evs) reduction(min:tier)
+            for (size_t a = 0; a < active.size(); ++a) {
+                const size_t i = active[a];
+                auto& choice = choices[i];
                 const auto& p = profiles[i];
+                if (round && std::none_of(p.spans.begin(), p.spans.end(), [&](const auto& s) {
+                        for (auto k = s.start / block; k <= (s.start + s.length) / block; ++k)
+                            if (changed[k] == round) return true;
+                        return false;
+                    })) {
+                    tier = std::min(tier, choice.tier);
+                    continue;
+                }
+                choice = {};
                 const int count = int(p.spans.size() / mates);
                 if (count < 2) continue;
                 const auto& ties = records[i].ties;
-                donor.resize(count);
-                auto total = [&](int j) { return int64_t(raw_score(ties[j])) + donor[j]; };
+                evs.resize(count);
+                auto total = [&](int j) { return int64_t(raw_score(ties[j])) + evs[j].total(); };
                 int best = -1, second = -1;
                 for (int j = 0; j < count; ++j) {
                     const int k = j * mates;
                     if (!p.spans[k].length || (!is_long && !p.spans[k + 1].length)) {
-                        donor[j] = INT32_MIN;
+                        evs[j].neg = INT32_MIN;
                         continue;
                     }
-                    donor[j] = score<is_long>(ref, p, k);
-                    if constexpr (!is_long) donor[j] += score<false>(ref, p, k + 1);
+                    evs[j] = {};
+                    score<is_long>(ref, p, k, evs[j]);
+                    if constexpr (!is_long) {
+                        const auto& s1 = p.spans[k];
+                        score<false>(ref, p, k + 1, evs[j], s1.start, s1.start + s1.length);
+                    }
                     if (best < 0 || total(j) > total(best)) best = j;
                 }
                 if (best < 0) continue;
                 // Compare to the final winner. Nearness within 30 bp is not transitive.
                 for (int j = 0; j < count; ++j) {
-                    if (donor[j] == INT32_MIN || !distinct(ties[j], ties[best])) continue;
+                    if (evs[j].neg == INT32_MIN || !distinct(ties[j], ties[best])) continue;
                     if (second < 0 || total(j) > total(second)) second = j;
                 }
                 if (second < 0) continue;
-                const int64_t margin = total(best) - total(second);
-                if (margin >= min_margin && int64_t(donor[best]) - donor[second] >= min_donor) {
-                    chosen_idx[i] = best;
-                    chosen_margin[i] = int32_t(std::min<int64_t>(margin, INT32_MAX));
-                    chosen_second_donor[i] = donor[second];
+                const auto& win = evs[best];
+                const auto& rival = evs[second];
+                const int margin = int(std::min<int64_t>(total(best) - total(second), INT32_MAX));
+                const int64_t donor_diff = int64_t(win.total()) - rival.total();
+                if constexpr (is_long) {
+                    if (margin < 8 || donor_diff < 6 || (!win.pos_hits && rival.neg > -12)) continue;
+                    if (win.pos_hits >= 2 && win.neg == 0 && margin >= 24 && donor_diff >= 16)
+                        choice.tier = 0;
+                    else if (win.pos_hits >= 2 && win.total() > 0 && margin >= 14 && donor_diff >= 10)
+                        choice.tier = 1;
+                    choice.mapq = long_mapq(margin, win.pos_hits, win.neg, rival.total());
+                } else {
+                    // In repeats a coincident allele must not erase a clear
+                    // alignment lead. Even a small deficit needs several hits.
+                    const int64_t deficit = int64_t(ties.front().pair_score) - ties[best].pair_score;
+                    if (count > 4 && deficit > 0 && (win.pos_hits < 3 || deficit >= 8)) continue;
+                    if (margin < 4 || donor_diff < 4 || (!win.pos_hits && rival.neg > -5)) continue;
+                    choice.tier = short_tier(win, rival, ties, margin, donor_diff);
+                    choice.mapq = short_mapq(margin, win, rival, count);
+                }
+                choice.idx = best;
+                tier = std::min(tier, choice.tier);
+            }
+            // At convergence or the safety cap, emit remaining choices read-only.
+            if (tier == final_pass || round == max_rounds) break;
+
+            // The parallel barrier precedes this single writer. Compact in
+            // input order so the next round sees exactly one new snapshot.
+            size_t remaining = 0;
+            for (size_t i : active) {
+                const auto& choice = choices[i];
+                if (choice.tier != tier) {
+                    active[remaining++] = i;
+                    continue;
+                }
+                const size_t base_j = choice.idx * mates;
+                for (int m = 0; m < mates; ++m) {
+                    const size_t j = base_j + m;
+                    const uint64_t elo = m ? profiles[i].spans[base_j].start : 0;
+                    const uint64_t ehi = m ? elo + profiles[i].spans[base_j].length : 0;
+                    add_profile(ref, profiles[i], j, elo, ehi);
+                    const auto& s = profiles[i].spans[j];
+                    for (auto k = s.start / block; k <= (s.start + s.length) / block; ++k)
+                        changed[k] = round + 1;
                 }
             }
-            if (final) break;
-
-            // The parallel loop's barrier precedes this single writer. No read
-            // can influence another decision until the next round starts.
-            size_t newly_locked = 0;
-            for (size_t i = 0; i < n; ++i) {
-                if (locked[i] || chosen_idx[i] < 0) continue;
-                locked[i] = 1;
-                ++newly_locked;
-                for (int m = 0; m < mates; ++m)
-                    add_profile(ref, profiles[i], chosen_idx[i] * mates + m);
-            }
-            if (!newly_locked) round = (strict ? relaxed : rounds) - 1;
+            active.resize(remaining);
         }
 
         ThreadScratch scratch;
         #pragma omp parallel for schedule(dynamic, 64) num_threads(threads) firstprivate(scratch)
         for (size_t i = 0; i < n; ++i) {
-            if (chosen_idx[i] < 0) continue;
-            const uint8_t mq = is_long ? long_mapq(chosen_margin[i], chosen_second_donor[i])
-                                       : short_mapq(chosen_margin[i], chosen_second_donor[i]);
-            emit(i, chosen_idx[i], mq, scratch);
+            const auto& choice = choices[i];
+            if (choice.idx >= 0) emit(i, choice.idx, choice.mapq, scratch);
         }
     }
 };
@@ -391,18 +543,23 @@ DonorEvidence::DonorEvidence(uint64_t ref_len) : impl_(new Impl(ref_len)) {}
 DonorEvidence::~DonorEvidence() { delete impl_; }
 
 void DonorEvidence::add_alignment(const Reference& ref, const FastqRead& read,
-                                  const Alignment& aln, bool is_long) {
+                                  const Alignment& aln, bool is_long,
+                                  uint64_t excl_lo, uint64_t excl_hi) {
     if (!located(ref, aln)) return;
     const std::lock_guard lock(impl_->writer);
     const Query query{read, aln.is_rev, is_long};
     walk_cigar(query, ref.contigs[aln.contig_id].offset + aln.pos_0based, aln,
         [&](uint64_t pos, size_t q, uint32_t n) {
             for (uint32_t i = 0; i < n; ++i) {
+                if (pos + i >= excl_lo && pos + i < excl_hi) continue;
                 const uint8_t b = query.base(q + i);
                 if (b < 4) impl_->increment(pos + i, b);
             }
         },
-        [&](uint64_t key) { impl_->indels.increment(key); },
+        [&](uint64_t key) {
+            const uint64_t pos = key >> 20;
+            if (pos < excl_lo || pos >= excl_hi) impl_->indels.increment(key);
+        },
         [](uint64_t, uint32_t) {});
 }
 
@@ -431,6 +588,14 @@ void DonorEvidence::resolve_short_pairs(const Reference& ref, const InsertStats&
             Alignment a, b;
             emit_short_pair_at(ref, rec.r1, rec.r2, rec.ties[j], isize, cfg, mq, mq, a, b, work);
             if (located(ref, a) && located(ref, b)) {
+                if (rec.init1.is_mapped && a.contig_id == rec.init1.contig_id &&
+                    a.is_rev == rec.init1.is_rev &&
+                    std::abs(int64_t(a.pos_0based) - rec.init1.pos_0based) <= 30)
+                    a.mapq = std::max(a.mapq, rec.init1.mapq);
+                if (rec.init2.is_mapped && b.contig_id == rec.init2.contig_id &&
+                    b.is_rev == rec.init2.is_rev &&
+                    std::abs(int64_t(b.pos_0based) - rec.init2.pos_0based) <= 30)
+                    b.mapq = std::max(b.mapq, rec.init2.mapq);
                 rec.init1 = std::move(a);
                 rec.init2 = std::move(b);
             }
@@ -450,7 +615,7 @@ void DonorEvidence::resolve_long_reads(const Reference& ref, const MinimizerInde
         const auto& rec = ambig[i];
         if (rec.ties.size() < 2) continue;
         auto& p = profiles[i];
-        const size_t count = std::min<size_t>(16, rec.ties.size());
+        const size_t count = rec.ties.size();
         p.spans.reserve(count);
         for (size_t j = 0; j < count; ++j) {
             tmp.reset();

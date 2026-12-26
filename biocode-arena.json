@@ -18,12 +18,77 @@
   },
   "development": {
     "budget_s": 7200,
-    "used_s": 0,
+    "used_s": 6800,
     "network": "none",
     "data": "synthetic Illumina/HiFi/ONT FASTQ fixtures and local public benchmark aggregate metrics"
   },
   "license": "MIT",
   "device": "cpu",
   "upstream": null,
-  "summary": "Fast deterministic C++23/OpenMP multi-platform DNA read mapper with parallel canonical minimizer indexing, ungapped-shortcut and banded affine-gap paired-end alignment with mate rescue, and sparse DP long-read chaining"
+  "summary": "Fast deterministic C++23/OpenMP multi-platform DNA read mapper with parallel canonical minimizer indexing, ungapped-shortcut and SIMD banded affine-gap paired-end alignment with mate rescue, sparse DP long-read chaining, and donor-consensus priority-hysteresis wavefront repeat resolution",
+  "artifact_sha256": "11e6030937db07c4953e646b78d9c74102d478552cfcc98b62966c22c66bbb9f",
+  "self_test": {
+    "nbb_commit": "0aea76627c79e84dc0b2b79fdaf2eb5a040cf365",
+    "checked_at": "2026-12-26T19:51:08+00:00",
+    "resource_class": "8c-64g@local",
+    "cpu_model": "AMD Ryzen Threadripper PRO 5975WX 32-Cores",
+    "enforced": true,
+    "artifact_sha256": "11e6030937db07c4953e646b78d9c74102d478552cfcc98b62966c22c66bbb9f",
+    "data_manifests": {
+      "readmapping": "461847b89807a7653498f158bd768f629ad2b93ee9c4fee39e2baae9479ebdac"
+    },
+    "quality": 98.20749915132016,
+    "configuration_exclusions": [],
+    "datasets": {
+      "ecoli-pe150": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9921558333333333,
+        "wall_s": 2.778,
+        "peak_gb": 0.6072235107421875
+      },
+      "dmel-pe150": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9527817,
+        "wall_s": 87.185,
+        "peak_gb": 8.806671142578125
+      },
+      "chr20-pe150": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9784622887433101,
+        "wall_s": 73.388,
+        "peak_gb": 5.381370544433594
+      },
+      "dmel-ont": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9976347191339706,
+        "wall_s": 48.201,
+        "peak_gb": 3.5101966857910156
+      },
+      "dmel-hifi": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9990440341757783,
+        "wall_s": 43.681,
+        "peak_gb": 3.511505126953125
+      },
+      "maize-pe100": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9707036,
+        "wall_s": 138.472,
+        "peak_gb": 6.631923675537109
+      },
+      "divergent-pe150": {
+        "status": "ok",
+        "metric_key": "f1",
+        "metric": 0.9904009255011569,
+        "wall_s": 92.794,
+        "peak_gb": 9.462909698486328
+      }
+    }
+  }
 }

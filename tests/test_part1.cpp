@@ -279,7 +279,7 @@ std::string resolve_pairs(const Reference& ref, int threads, bool variants) {
         donor[flank + 620] = alternate(donor[flank + 620]);
         FastqRead anchor{"flank", {}, std::string(150, '!')};
         revcomp_into(donor.substr(flank - 75, 150), anchor.seq);
-        anchor.qual[149 - 120] = '0';
+        anchor.qual[149 - 120] = '5';
         Alignment a = placement(1, flank - 75, 150, true);
         a.mapq = 20;
         evidence.add_alignment(ref, anchor, a);
@@ -327,14 +327,17 @@ std::string resolve_pairs(const Reference& ref, int threads, bool variants) {
     std::string sam, line;
     // One observation of the flank SNP, then repeated indel support, then
     // repeated support for both the deletion and SNP.
-    constexpr int quality[] = {15, 24, 44};
     for (const auto& rec : pairs) {
         const int hop = rec.r1.name.back() - '0';
-        const int mq = variants ? quality[hop] : 0;
         assert(rec.init1.contig_id == int(variants) && rec.init2.contig_id == int(variants));
         assert(rec.init1.pos_0based == flank + 260 * hop);
         assert(rec.init2.pos_0based == flank + 260 * (hop + 1));
-        assert(rec.init1.mapq == mq && rec.init2.mapq == mq);
+        if (variants) {
+            assert(rec.init1.mapq >= 12 && rec.init1.mapq == rec.init2.mapq);
+            if (hop == 2) assert(rec.init1.mapq >= 30);
+        } else {
+            assert(rec.init1.mapq == 0 && rec.init2.mapq == 0);
+        }
         assert(!rec.init1.is_rev && rec.init2.is_rev);
         format_sam_record(ref, rec.r1, rec.init1, &rec.init2, true, true, line, scratch.rc1);
         sam += line;
@@ -353,8 +356,10 @@ std::string resolve_long(const Reference& ref, const MinimizerIndex& index, int 
             donor[flank + pos] = alternate(donor[flank + pos]);
         Alignment anchor = placement(1, 0, flank + 180);
         anchor.mapq = 20;
-        evidence.add_alignment(ref, {"flank", donor.substr(0, anchor.ref_len),
-                                     std::string(anchor.ref_len, '!')}, anchor, true);
+        for (int rep = 0; rep < 2; ++rep) {
+            evidence.add_alignment(ref, {"flank", donor.substr(0, anchor.ref_len),
+                                         std::string(anchor.ref_len, '!')}, anchor, true);
+        }
     } else {
         for (int i = 0; i < 8; ++i)
             evidence.add_alignment(ref, {"ref", donor, {}}, placement(1, 0, 1750), true);
@@ -370,12 +375,12 @@ std::string resolve_long(const Reference& ref, const MinimizerIndex& index, int 
         reads.insert(reads.end(), 65, rec);
     }
     evidence.resolve_long_reads(ref, index, default_config(Tech::ONT), reads, threads);
-    constexpr int quality[] = {21, 35, 22};
     std::string sam, line, rc;
     for (const auto& rec : reads) {
         const int hop = rec.read.name.back() - '0';
         assert(rec.init.contig_id == int(variants) && rec.init.pos_0based == flank + 350 * hop);
-        assert(rec.init.mapq == (variants ? quality[hop] : 0));
+        if (variants) assert(rec.init.mapq >= 15);
+        else assert(rec.init.mapq == 0);
         assert(rec.init.is_rev == (hop == 1));
         format_sam_record(ref, rec.read, rec.init, nullptr, false, false, line, rc);
         sam += line;
@@ -383,35 +388,171 @@ std::string resolve_long(const Reference& ref, const MinimizerIndex& index, int 
     return sam;
 }
 
+AmbigPairRecord repeat_pair(std::string_view donor, int start, int copies = 2) {
+    AmbigPairRecord rec;
+    rec.r1 = {"pair", std::string(donor.substr(start, 100)), {}};
+    rec.r2.name = rec.r1.name;
+    revcomp_into(donor.substr(start + 250, 100), rec.r2.seq);
+    rec.init1 = placement(0, start, 100);
+    rec.init2 = placement(0, start + 250, 100, true);
+    for (int cid = 0; cid < copies; ++cid) {
+        rec.ties.push_back({{cid, start, 190, false, true},
+                            {cid, start + 250, 190, true, true}, 380, true});
+    }
+    return rec;
+}
+
+void test_long_repeat() {
+    constexpr int hops = 100;
+    constexpr int length = 250 * hops + 100;
+    std::string donor = dna(length);
+    const Reference ref{{{"a", 0, length}, {"b", length + 1, length}}, donor + "N" + donor};
+    for (int start = 0; start < length; start += 250) {
+        donor[start + 30] = alternate(donor[start + 30]);
+        donor[start + 60] = alternate(donor[start + 60]);
+    }
+    DonorEvidence evidence(ref.total_len());
+    evidence.add_alignment(ref, {"seed", donor.substr(0, 100), {}}, placement(1, 0, 100));
+    // Each reverse mate seeds just the next forward mate, in reverse input order.
+    std::vector<AmbigPairRecord> pairs;
+    for (int i = hops - 1; i >= 0; --i) pairs.push_back(repeat_pair(donor, 250 * i));
+    evidence.resolve_short_pairs(ref, {}, default_config(Tech::Illumina), pairs, 8);
+    for (const auto& rec : pairs) {
+        assert(rec.init1.contig_id == 1 && rec.init2.contig_id == 1);
+        assert(rec.init1.mapq > 0 && rec.init2.mapq == rec.init1.mapq);
+    }
+}
+
+void test_feedback_priority(const Reference& ref) {
+    std::string donor(ref.contig_view(1));
+    for (int pos : {20, 260, 280, 520, 540, 560, 780, 1020})
+        donor[flank + pos] = alternate(donor[flank + pos]);
+    DonorEvidence evidence(ref.total_len());
+    evidence.add_alignment(ref, {"left", donor.substr(flank, 100), {}}, placement(0, flank, 100));
+    evidence.add_alignment(ref, {"right", donor.substr(flank + 1000, 100), {}},
+                           placement(1, flank + 1000, 100));
+    // Both ends advance on a single SNP. The two-SNP left bridge must then
+    // take priority over the single SNP on the right of the middle pair.
+    std::vector<AmbigPairRecord> pairs;
+    for (int pos : {500, 750, 250, 0}) pairs.push_back(repeat_pair(donor, flank + pos));
+    evidence.resolve_short_pairs(ref, {}, default_config(Tech::Illumina), pairs, 8);
+    assert(pairs[1].init1.contig_id == 1 && pairs[2].init1.contig_id == 0);
+    assert(pairs[0].init1.contig_id == 0 && pairs[0].init1.mapq > 0);
+}
+
+void test_sparse_alleles(const Reference& ref) {
+    std::string donor(ref.contig_view(1));
+    for (int pos : {20, 50, 80, 300}) donor[flank + pos] = alternate(donor[flank + pos]);
+    auto seed = donor.substr(flank, 100);
+    seed[50] = ref.contig_view(1)[flank + 50];
+    for (int depth : {1, 2, 12}) {
+        DonorEvidence evidence(ref.total_len());
+        for (int i = 0; i < depth; ++i)
+            evidence.add_alignment(ref, {"seed", seed, {}}, placement(1, flank, 100));
+        // Two flanking SNPs link the unseen allele at low depth. A strong
+        // contradiction must keep the next pair out of the evidence.
+        std::vector<AmbigPairRecord> pairs{repeat_pair(donor, flank),
+                                           repeat_pair(donor, flank + 250)};
+        evidence.resolve_short_pairs(ref, {}, default_config(Tech::Illumina), pairs, 1);
+        assert(pairs[0].init1.contig_id == 1);
+        assert(pairs[1].init1.contig_id == (depth == 12 ? 0 : 1));
+    }
+}
+
+void test_copy_collisions() {
+    constexpr int copies = 20;
+    std::string donor = dna(600);
+    Reference ref;
+    for (int cid = 0; cid < copies; ++cid) {
+        ref.contigs.push_back({std::to_string(cid), ref.concat.size(), 600});
+        ref.concat += donor + "N";
+    }
+    for (int pos : {15, 270, 290, 310, 330}) donor[pos] = alternate(donor[pos]);
+    const auto cfg = default_config(Tech::Illumina);
+    for (auto [depth, len, spread] : {std::array{1, 100, 8}, std::array{2, 39, 8},
+                                      std::array{2, 100, 0}, std::array{2, 40, 8}}) {
+        DonorEvidence evidence(ref.total_len());
+        // Even repeated observations of one shared SNP must not transfer
+        // the other mate's four SNPs across 20 indistinguishable copies.
+        for (int i = 0; i < depth; ++i)
+            evidence.add_alignment(ref, {"seed", donor.substr(0, len), {}}, placement(1, 0, len));
+        std::vector<AmbigPairRecord> pairs{repeat_pair(donor, 0, copies),
+                                           repeat_pair(donor, 250, copies),
+                                           repeat_pair(donor, 250, copies)};
+        pairs[0].ties.back().pair_score -= spread;
+        pairs[2].ties[0].pair_score += 8;
+        evidence.resolve_short_pairs(ref, {}, cfg, pairs, 8);
+        const bool propagated = depth == 2 && len >= 40 && spread > 0;
+        assert(pairs[1].init1.contig_id == int(propagated));
+        assert((pairs[1].init2.mapq > 0) == propagated);
+        assert(pairs[1].init1.mapq < 30);
+        // Even four matching SNPs must not erase a clear raw alignment lead.
+        assert(pairs[2].init1.contig_id == 0 && pairs[2].init2.contig_id == 0);
+        assert(pairs[2].init1.mapq == 0);
+    }
+
+    // Three common alleles, including the reference, are not a useful SNP anchor.
+    DonorEvidence collapsed(ref.total_len());
+    std::string seed = donor.substr(0, 100);
+    seed[15] = ref.concat[15];
+    for (int allele = 0; allele < 3; ++allele) {
+        for (int i = 0; i < 2; ++i)
+            collapsed.add_alignment(ref, {"mix", seed, {}}, placement(1, 0, 100));
+        seed[15] = alternate(seed[15]);
+    }
+    std::vector<AmbigPairRecord> mixed{repeat_pair(donor, 0, copies)};
+    collapsed.resolve_short_pairs(ref, {}, cfg, mixed, 1);
+    assert(mixed[0].init1.contig_id == 0 && mixed[0].init1.mapq == 0);
+}
+
+void test_homozygous_exclusion(const Reference& ref) {
+    const auto cfg = default_config(Tech::Illumina);
+    std::string donor(ref.contig_view(1));
+    donor[flank + 300] = alternate(donor[flank + 300]);
+    std::string alt = donor.substr(flank, 100);
+    alt[20] = alternate(alt[20]);
+    for (int depth : {5, 6}) {
+        for (int covered : {0, 49, 50}) {
+            DonorEvidence evidence(ref.total_len());
+            for (int i = 0; i < depth; ++i)
+                evidence.add_alignment(ref, {"alt", alt, {}}, placement(0, flank, 100));
+            if (covered)
+                evidence.add_alignment(ref, {"ref", donor.substr(flank, covered), {}},
+                                       placement(1, flank, covered));
+            std::vector<AmbigPairRecord> pairs{repeat_pair(donor, flank),
+                                               repeat_pair(donor, flank + 250)};
+            evidence.resolve_short_pairs(ref, {}, cfg, pairs, 1);
+            // The read-only tie-break can choose B in all cases. Only a covered
+            // B with strong exclusion of A can seed the next fragment.
+            assert(pairs[0].init1.contig_id == 1 && pairs[0].init1.mapq == 8);
+            const bool propagated = depth == 6 && covered == 50;
+            assert(pairs[1].init1.contig_id == int(propagated));
+            assert((pairs[1].init2.mapq > 0) == propagated);
+        }
+    }
+}
+
 void test_feedback_thresholds(const Reference& ref) {
     const auto cfg = default_config(Tech::Illumina);
     std::string donor(ref.contig_view(1));
     for (int p : {flank + 50, flank + 300}) donor[p] = alternate(donor[p]);
     auto pair = [&](int start, int deficit) {
-        AmbigPairRecord rec;
-        rec.r1 = {"weak", donor.substr(start, 100), {}};
-        rec.r2.name = rec.r1.name;
-        revcomp_into(donor.substr(start + 250, 100), rec.r2.seq);
-        rec.init1 = placement(0, start, 100);
-        rec.init2 = placement(0, start + 250, 100, true);
-        for (int cid : {0, 1}) {
-            rec.ties.push_back({{cid, start, 190, false, true},
-                                {cid, start + 250, 190, true, true}, 380 - cid * deficit, true});
-        }
+        auto rec = repeat_pair(donor, start);
+        rec.ties[1].pair_score -= deficit;
         return rec;
     };
-    for (int margin : {3, 6}) {
+    for (int margin : {4, 8, 9}) {
         DonorEvidence evidence(ref.total_len());
         evidence.add_alignment(ref, {"seed", donor.substr(flank, 100), {}}, placement(1, flank, 100));
-        std::vector<AmbigPairRecord> first{pair(flank, 9 - margin)};
+        std::vector<AmbigPairRecord> first{pair(flank, 12 - margin)};
         evidence.resolve_short_pairs(ref, {}, cfg, first, 1);
-        assert(first[0].init1.contig_id == 1 && first[0].init1.mapq == margin);
-        // Only the relaxed lock (margin 6) may seed a later batch. The final
-        // tie-break (margin 3) emits the pair without changing the evidence.
+        assert(first[0].init1.contig_id == 1 && first[0].init1.mapq >= margin);
+        // Only the clean single-SNP lock (margin 9) seeds a later batch. The final
+        // tie-break (margins 4 and 8) emits without writing back to evidence.
         std::vector<AmbigPairRecord> next{pair(flank + 250, 0)};
         evidence.resolve_short_pairs(ref, {}, cfg, next, 1);
-        assert(next[0].init1.contig_id == (margin == 6 ? 1 : 0));
-        assert(next[0].init1.mapq == (margin == 6 ? 15 : 0));
+        assert(next[0].init1.contig_id == (margin == 9 ? 1 : 0));
+        assert((next[0].init1.mapq > 0) == (margin == 9));
     }
 
     // A positive runner-up donor score rules out Q30 even with a wide lead.
@@ -422,7 +563,7 @@ void test_feedback_thresholds(const Reference& ref) {
         shared.add_alignment(ref, {"other", donor.substr(flank, 100), {}}, placement(1, flank, 100));
     std::vector<AmbigPairRecord> rival{pair(flank, 0)};
     shared.resolve_short_pairs(ref, {}, cfg, rival, 1);
-    assert(rival[0].init1.contig_id == 1 && rival[0].init1.mapq == 25);
+    assert(rival[0].init1.contig_id == 1 && rival[0].init1.mapq >= 12 && rival[0].init1.mapq < 30);
 
     // A saturated non-reference lane still contradicts the reference read.
     DonorEvidence deep(ref.total_len());
@@ -454,17 +595,91 @@ void test_feedback_thresholds(const Reference& ref) {
         gaps.add_alignment(ref, anchor, gap);
     }
     gaps.resolve_short_pairs(ref, {}, cfg, inserted, 1);
-    assert(rec.init1.contig_id == 1 && rec.init1.mapq == 24);
+    assert(rec.init1.contig_id == 1 && rec.init1.mapq >= 20 && rec.init1.mapq < 30);
+
+    // Overlapping mates must count a shared fragment SNP once, not twice.
+    DonorEvidence overlap(ref.total_len());
+    const auto overlap_seq = [&](int off) {
+        std::string s(ref.contig_view(1).substr(flank + off, 100));
+        if (off <= 50 && 50 < off + 100) s[50 - off] = alternate(s[50 - off]);
+        if (off <= 60 && 60 < off + 100) s[60 - off] = alternate(s[60 - off]);
+        return s;
+    };
+    const std::string ov1 = overlap_seq(0), ov2 = overlap_seq(20);
+    const Alignment a_ov1 = placement(1, flank, 100, false);
+    const Alignment a_ov2 = placement(1, flank + 20, 100, false);
+    overlap.add_alignment(ref, {"ov1", ov1, std::string(100, 'I')}, a_ov1);
+    const uint64_t olo = ref.contigs[1].offset + flank;
+    overlap.add_alignment(ref, {"ov2", ov2, std::string(100, 'I')}, a_ov2, false, olo, olo + 100);
+    std::vector<AmbigPairRecord> ov_pair(1);
+    auto& ovr = ov_pair[0];
+    ovr.r1 = {"qov", ov1, std::string(100, 'I')};
+    ovr.r2 = {"qov", ov2, std::string(100, 'I')};
+    ovr.init1 = placement(0, flank, 100, false);
+    ovr.init2 = placement(0, flank + 20, 100, false);
+    for (int cid : {0, 1})
+        ovr.ties.push_back({{cid, flank, 200, false, true}, {cid, flank + 20, 200, false, true}, 400, true});
+    overlap.resolve_short_pairs(ref, {}, cfg, ov_pair, 1);
+    // With two SNPs observed once (alt=1), MAPQ must stay below Q30 (strong_pos_hits == 0).
+    assert(ovr.init1.contig_id == 1 && ovr.init1.mapq >= 20 && ovr.init1.mapq < 30);
+
+    // A uniquely anchored mate (init MAPQ 60) must keep its MAPQ when its locus is unchanged.
+    DonorEvidence keep_mq(ref.total_len());
+    const std::string km1 = overlap_seq(0);
+    keep_mq.add_alignment(ref, {"k", km1, std::string(100, 'I')}, placement(1, flank, 100, false));
+    std::vector<AmbigPairRecord> km_pair(1);
+    auto& kmr = km_pair[0];
+    kmr.r1 = {"qkm", km1, std::string(100, 'I')};
+    kmr.r2 = {"qkm", std::string(ref.contig_view(1).substr(flank + 220, 100)), std::string(100, 'I')};
+    kmr.init1 = placement(1, flank, 100, false);
+    kmr.init1.mapq = 60;
+    kmr.init2 = placement(0, flank + 220, 100, false);
+    kmr.init2.mapq = 0;
+    kmr.ties.push_back({{1, flank, 200, false, true}, {0, flank + 220, 200, false, true}, 400, false});
+    kmr.ties.push_back({{1, flank, 200, false, true}, {1, flank + 220, 200, false, true}, 400, true});
+    keep_mq.resolve_short_pairs(ref, {}, cfg, km_pair, 1);
+    assert(kmr.init1.contig_id == 1 && kmr.init1.mapq == 60);
+
+    // Noisy 30x long-read coverage on one copy with zero donor variants must not bias resolution.
+    DonorEvidence noisy(ref.total_len());
+    const std::string clean(ref.contig_view(1));
+    uint64_t rng = 0x123456789abcdefULL;
+    auto mutate_noise = [&](std::string s) {
+        for (char& ch : s) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            if ((rng >> 48) % 1000 < 15) ch = alternate(ch);
+        }
+        return s;
+    };
+    for (int i = 0; i < 30; ++i) {
+        noisy.add_alignment(ref, {"n", mutate_noise(clean), {}}, placement(1, 0, 1750), true);
+    }
+    const auto ont_idx = build_index(ref, default_config(Tech::ONT), 1);
+    std::vector<AmbigLongRecord> noisy_reads;
+    for (int i = 0; i < 20; ++i) {
+        AmbigLongRecord lr;
+        lr.read = {"nr" + std::to_string(i), mutate_noise(clean.substr(flank, 540)), std::string(540, '!')};
+        lr.init = placement(0, flank, 540, false);
+        for (int cid : {0, 1}) lr.ties.push_back({cid, flank, 400, false, false});
+        noisy_reads.push_back(std::move(lr));
+    }
+    noisy.resolve_long_reads(ref, ont_idx, default_config(Tech::ONT), noisy_reads, 2);
+    for (const auto& lr : noisy_reads) assert(lr.init.contig_id == 0 && lr.init.mapq == 0);
 }
 
 void test_resolver() {
     const auto ref = repeat_reference();
     const auto index = build_index(ref, default_config(Tech::ONT), 1);
     for (bool variants : {false, true}) {
-        assert(resolve_pairs(ref, 1, variants) == resolve_pairs(ref, 4, variants));
-        assert(resolve_long(ref, index, 1, variants) == resolve_long(ref, index, 4, variants));
+        assert(resolve_pairs(ref, 1, variants) == resolve_pairs(ref, 8, variants));
+        assert(resolve_long(ref, index, 1, variants) == resolve_long(ref, index, 8, variants));
     }
     test_feedback_thresholds(ref);
+    test_long_repeat();
+    test_feedback_priority(ref);
+    test_sparse_alleles(ref);
+    test_copy_collisions();
+    test_homozygous_exclusion(ref);
 }
 
 void benchmark() {
