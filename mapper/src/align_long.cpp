@@ -12,7 +12,6 @@ constexpr int kQposBits = 27;          // oriented query position inside a packe
 constexpr size_t kMinAnchors = 10;     // fewer anchors than this relaxes the occurrence cap
 constexpr size_t kMaxAnchors = 250000; // rarest minimizers first beyond this many
 constexpr size_t kMaxChains = 6;
-constexpr int kSameLocusGap = 500;     // chains at most this far apart on the reference share a locus
 constexpr int kMaxGapLen = 12000;      // longest inter-anchor gap given to the DP
 constexpr int kLongGapLen = 4000;      // gaps beyond this get the narrower band
 constexpr int kMaxGapDiff = 400;       // largest length difference given to the DP
