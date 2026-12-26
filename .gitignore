@@ -1,0 +1,3 @@
+mapper/bin/
+*.o
+/tmp/
